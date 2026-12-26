@@ -98,6 +98,7 @@ struct App {
     text_edit: Option<TextEdit>,
     theme: Theme,
     view: View,
+    last_win_size: Option<(f64, f64)>,
     cached_cropped: Option<Surface>,
     show_toolbar: bool,
     context_menu: Option<ContextMenu>,
@@ -136,6 +137,7 @@ impl App {
             text_edit: None,
             theme: Theme::load(),
             view: View::new(),
+            last_win_size: None,
             cached_cropped: None,
             show_toolbar: true,
             context_menu: None,
@@ -182,6 +184,7 @@ impl App {
             let (iw, ih) = self.canvas.img_size();
             let reserve = self.bottom_reserve(win_w, win_h);
             self.view.fit(win_w, win_h, iw as f64, ih as f64, reserve);
+            self.last_win_size = Some((win_w, win_h));
         }
     }
 
@@ -523,9 +526,16 @@ impl App {
         match ev {
             WlEvent::Configure { width, height } => {
                 let (w, h) = (width as f64, height as f64);
-                let (iw, ih) = self.canvas.img_size();
-                let reserve = self.bottom_reserve(w, h);
-                self.view.fit(w, h, iw as f64, ih as f64, reserve);
+                if !self.view.fitted {
+                    let (iw, ih) = self.canvas.img_size();
+                    let reserve = self.bottom_reserve(w, h);
+                    self.view.fit(w, h, iw as f64, ih as f64, reserve);
+                } else if let Some((old_w, old_h)) = self.last_win_size {
+                    // Preserve user's zoom & pan, keeping the viewport center anchored.
+                    self.view.pan_x += (w - old_w) * 0.5;
+                    self.view.pan_y += (h - old_h) * 0.5;
+                }
+                self.last_win_size = Some((w, h));
                 self.context_menu = None;
                 self.dirty = true;
             }
