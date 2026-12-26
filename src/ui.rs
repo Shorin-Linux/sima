@@ -1,191 +1,122 @@
-use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform,
-};
-
-use crate::canvas::{
-    Canvas, PRESET_COLORS, Tool, fill_rounded_rect, stroke_rounded_rect,
-};
-use crate::font::FontFace;
+use crate::canvas::{Canvas, PRESET_COLORS, Tool};
+use crate::ffi::Context;
 use crate::theme::{Rgba, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
     Tool(Tool),
     Color(usize),
-    CycleWidth,
+    SizeDown,
+    SizeBadge,
+    SizeUp,
     ToggleFill,
     Undo,
     Redo,
-    Copy,
-    Save,
 }
 
 #[derive(Clone, Debug)]
 pub struct HitBox {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
     pub action: UiAction,
     pub tip: &'static str,
     pub enabled: bool,
 }
 
 impl HitBox {
-    pub fn contains(&self, px: f32, py: f32) -> bool {
+    pub fn contains(&self, px: f64, py: f64) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
 }
 
 pub struct ToolbarLayout {
-    pub bar_x: f32,
-    pub bar_y: f32,
-    pub bar_w: f32,
-    pub bar_h: f32,
+    pub bar_x: f64,
+    pub bar_y: f64,
+    pub bar_w: f64,
+    pub bar_h: f64,
     pub items: Vec<HitBox>,
-    pub dividers: Vec<f32>,
+    /// Vertical dividers: (x, y0, y1)
+    pub v_dividers: Vec<(f64, f64, f64)>,
+    /// Optional horizontal divider when wrapped into 2 rows: (x0, x1, y)
+    pub h_divider: Option<(f64, f64, f64)>,
 }
 
 impl ToolbarLayout {
-    pub fn build(win_w: f32, win_h: f32, can_undo: bool, can_redo: bool) -> Self {
-        let btn = 32.0;
-        let gap = 3.0;
-        let pad_x = 10.0;
-        let div_gap = 7.0;
-        let bar_h = 44.0;
+    /// Responsive floating toolbar: single row on wide windows, automatically wraps into 2 centered rows on narrow windows so nothing is ever clipped.
+    pub fn build(win_w: f64, win_h: f64, can_undo: bool, can_redo: bool) -> Self {
+        let btn = 30.0;
+        let gap = 2.0;
+        let pad_x = 8.0;
+        let pad_y = 6.0;
+        let row_h = btn;
+        let div_gap = 6.0;
+        let sw_w = 20.0;
 
-        let mut items = Vec::with_capacity(26);
-        let mut dividers = Vec::new();
-        let mut cx = pad_x;
+        // Calculate Group A (12 tools) width
+        let tools_w = 12.0 * btn + 11.0 * gap;
+        // Calculate Group B (7 colors + size [- 4px +] + fill + undo/redo) width
+        let colors_w = 7.0 * sw_w + 6.0 * 2.0;
+        let size_w = 22.0 + 36.0 + 22.0; // '-' + '4px' + '+'
+        let group_b_w = colors_w
+            + (div_gap * 2.0 + 1.0)
+            + size_w
+            + gap
+            + btn
+            + (div_gap * 2.0 + 1.0)
+            + (btn * 2.0 + gap);
 
-        // 12 tools
-        for &t in &Tool::ALL {
-            items.push(HitBox {
-                x: cx,
-                y: (bar_h - btn) * 0.5,
-                w: btn,
-                h: btn,
-                action: UiAction::Tool(t),
-                tip: t.label(),
-                enabled: true,
-            });
-            cx += btn + gap;
-        }
-        cx -= gap;
+        let single_row_w = pad_x * 2.0 + tools_w + (div_gap * 2.0 + 1.0) + group_b_w;
+        let two_row = single_row_w + 20.0 > win_w;
 
-        // Divider 1
-        cx += div_gap;
-        dividers.push(cx);
-        cx += 1.0 + div_gap;
+        let mut items = Vec::with_capacity(28);
+        let mut v_dividers = Vec::new();
 
-        // 7 preset colors
-        let sw_w = 22.0;
-        for i in 0..PRESET_COLORS.len() {
-            items.push(HitBox {
-                x: cx,
-                y: (bar_h - btn) * 0.5,
-                w: sw_w,
-                h: btn,
-                action: UiAction::Color(i),
-                tip: "切换颜色",
-                enabled: true,
-            });
-            cx += sw_w + 2.0;
-        }
-        cx -= 2.0;
+        let (bar_w, bar_h, h_divider) = if !two_row {
+            let bh = row_h + pad_y * 2.0;
+            let mut cx = pad_x;
+            for &t in &Tool::ALL {
+                items.push(HitBox { x: cx, y: pad_y, w: btn, h: btn, action: UiAction::Tool(t), tip: t.label(), enabled: true });
+                cx += btn + gap;
+            }
+            cx -= gap;
+            cx += div_gap;
+            v_dividers.push((cx, pad_y + 5.0, pad_y + row_h - 5.0));
+            cx += 1.0 + div_gap;
+            Self::push_group_b(&mut items, &mut v_dividers, cx, pad_y, btn, gap, sw_w, div_gap, can_undo, can_redo);
+            (single_row_w, bh, None)
+        } else {
+            let bw = tools_w.max(group_b_w) + pad_x * 2.0;
+            let row_gap = 8.0;
+            let bh = pad_y * 2.0 + row_h * 2.0 + row_gap;
+            // Row 1 (centered tools)
+            let mut cx1 = (bw - tools_w) * 0.5;
+            for &t in &Tool::ALL {
+                items.push(HitBox { x: cx1, y: pad_y, w: btn, h: btn, action: UiAction::Tool(t), tip: t.label(), enabled: true });
+                cx1 += btn + gap;
+            }
+            // Row 2 (centered colors + size + actions)
+            let y2 = pad_y + row_h + row_gap;
+            let cx2 = (bw - group_b_w) * 0.5;
+            Self::push_group_b(&mut items, &mut v_dividers, cx2, y2, btn, gap, sw_w, div_gap, can_undo, can_redo);
+            let hy = pad_y + row_h + row_gap * 0.5;
+            (bw, bh, Some((pad_x + 4.0, bw - pad_x - 4.0, hy)))
+        };
 
-        // Divider 2
-        cx += div_gap;
-        dividers.push(cx);
-        cx += 1.0 + div_gap;
-
-        // Width & Fill toggle
-        items.push(HitBox {
-            x: cx,
-            y: (bar_h - btn) * 0.5,
-            w: btn,
-            h: btn,
-            action: UiAction::CycleWidth,
-            tip: "切换粗细 ([ / ])",
-            enabled: true,
-        });
-        cx += btn + gap;
-        items.push(HitBox {
-            x: cx,
-            y: (bar_h - btn) * 0.5,
-            w: btn,
-            h: btn,
-            action: UiAction::ToggleFill,
-            tip: "切换填充 / 文字底框 (F)",
-            enabled: true,
-        });
-        cx += btn;
-
-        // Divider 3
-        cx += div_gap;
-        dividers.push(cx);
-        cx += 1.0 + div_gap;
-
-        // Undo / Redo
-        items.push(HitBox {
-            x: cx,
-            y: (bar_h - btn) * 0.5,
-            w: btn,
-            h: btn,
-            action: UiAction::Undo,
-            tip: "撤销 (Ctrl+Z)",
-            enabled: can_undo,
-        });
-        cx += btn + gap;
-        items.push(HitBox {
-            x: cx,
-            y: (bar_h - btn) * 0.5,
-            w: btn,
-            h: btn,
-            action: UiAction::Redo,
-            tip: "重做 (Ctrl+Shift+Z)",
-            enabled: can_redo,
-        });
-        cx += btn;
-
-        // Divider 4
-        cx += div_gap;
-        dividers.push(cx);
-        cx += 1.0 + div_gap;
-
-        // Copy / Save
-        items.push(HitBox {
-            x: cx,
-            y: (bar_h - btn) * 0.5,
-            w: btn,
-            h: btn,
-            action: UiAction::Copy,
-            tip: "复制 (Ctrl+C)",
-            enabled: true,
-        });
-        cx += btn + gap;
-        items.push(HitBox {
-            x: cx,
-            y: (bar_h - btn) * 0.5,
-            w: btn,
-            h: btn,
-            action: UiAction::Save,
-            tip: "保存 (Ctrl+S)",
-            enabled: true,
-        });
-        cx += btn + pad_x;
-
-        let bar_w = cx;
         let bar_x = ((win_w - bar_w) * 0.5).max(8.0);
-        let bar_y = (win_h - bar_h - 16.0).max(8.0);
+        let bar_y = (win_h - bar_h - 14.0).max(8.0);
 
         for it in &mut items {
             it.x += bar_x;
             it.y += bar_y;
         }
-        for d in &mut dividers {
-            *d += bar_x;
+        for d in &mut v_dividers {
+            d.0 += bar_x;
+            d.1 += bar_y;
+            d.2 += bar_y;
         }
+        let h_divider = h_divider.map(|(x0, x1, y)| (x0 + bar_x, x1 + bar_x, y + bar_y));
 
         Self {
             bar_x,
@@ -193,72 +124,95 @@ impl ToolbarLayout {
             bar_w,
             bar_h,
             items,
-            dividers,
+            v_dividers,
+            h_divider,
         }
     }
 
-    pub fn hit(&self, px: f32, py: f32) -> Option<&HitBox> {
+    #[allow(clippy::too_many_arguments)]
+    fn push_group_b(
+        items: &mut Vec<HitBox>,
+        v_dividers: &mut Vec<(f64, f64, f64)>,
+        mut cx: f64,
+        y: f64,
+        btn: f64,
+        gap: f64,
+        sw_w: f64,
+        div_gap: f64,
+        can_undo: bool,
+        can_redo: bool,
+    ) {
+        for i in 0..PRESET_COLORS.len() {
+            items.push(HitBox { x: cx, y, w: sw_w, h: btn, action: UiAction::Color(i), tip: "切换颜色", enabled: true });
+            cx += sw_w + 2.0;
+        }
+        cx -= 2.0;
+
+        cx += div_gap;
+        v_dividers.push((cx, y + 5.0, y + btn - 5.0));
+        cx += 1.0 + div_gap;
+
+        // Explicit `-  4px  +` size adjuster (click or wheel!)
+        items.push(HitBox { x: cx, y, w: 22.0, h: btn, action: UiAction::SizeDown, tip: "减小粗细 / 字号 ([)", enabled: true });
+        cx += 22.0;
+        items.push(HitBox { x: cx, y, w: 36.0, h: btn, action: UiAction::SizeBadge, tip: "滚轮或点击切换粗细 / 字号", enabled: true });
+        cx += 36.0;
+        items.push(HitBox { x: cx, y, w: 22.0, h: btn, action: UiAction::SizeUp, tip: "增大粗细 / 字号 (])", enabled: true });
+        cx += 22.0 + gap;
+
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::ToggleFill, tip: "填充 / 文字底框 (F)", enabled: true });
+        cx += btn;
+
+        cx += div_gap;
+        v_dividers.push((cx, y + 5.0, y + btn - 5.0));
+        cx += 1.0 + div_gap;
+
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Undo, tip: "撤销 (Ctrl+Z)", enabled: can_undo });
+        cx += btn + gap;
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Redo, tip: "重做 (Ctrl+Shift+Z)", enabled: can_redo });
+    }
+
+    pub fn hit(&self, px: f64, py: f64) -> Option<&HitBox> {
         self.items.iter().find(|it| it.contains(px, py))
     }
 
-    pub fn in_bar(&self, px: f32, py: f32) -> bool {
-        px >= self.bar_x
-            && px <= self.bar_x + self.bar_w
-            && py >= self.bar_y
-            && py <= self.bar_y + self.bar_h
+    pub fn in_bar(&self, px: f64, py: f64) -> bool {
+        px >= self.bar_x && px <= self.bar_x + self.bar_w && py >= self.bar_y && py <= self.bar_y + self.bar_h
     }
 }
 
 pub fn draw_toolbar(
-    pix: &mut PixmapMut<'_>,
+    cr: &Context,
     layout: &ToolbarLayout,
     canvas: &Canvas,
     theme: &Theme,
-    font: &FontFace,
-    hover: Option<(f32, f32)>,
+    hover: Option<(f64, f64)>,
+    win_w: f64,
 ) {
-    // Soft outer drop shadow
-    fill_rounded_rect(
-        pix,
+    // Drop shadow + surface + 1px border
+    cr.fill_rounded_rect(
         layout.bar_x - 2.0,
         layout.bar_y + 3.0,
         layout.bar_w + 4.0,
         layout.bar_h + 2.0,
-        15.0,
+        14.0,
         Rgba(0, 0, 0, if theme.dark { 90 } else { 36 }),
     );
-    // Pill surface + 1px border
-    fill_rounded_rect(
-        pix,
-        layout.bar_x,
-        layout.bar_y,
-        layout.bar_w,
-        layout.bar_h,
-        13.0,
-        theme.surface,
-    );
-    stroke_rounded_rect(
-        pix,
-        layout.bar_x + 0.5,
-        layout.bar_y + 0.5,
-        layout.bar_w - 1.0,
-        layout.bar_h - 1.0,
-        13.0,
-        1.0,
-        theme.border,
-    );
+    cr.fill_rounded_rect(layout.bar_x, layout.bar_y, layout.bar_w, layout.bar_h, 12.0, theme.surface);
+    cr.stroke_rounded_rect(layout.bar_x + 0.5, layout.bar_y + 0.5, layout.bar_w - 1.0, layout.bar_h - 1.0, 12.0, 1.0, theme.border);
 
-    // Vertical dividers
-    for &dx in &layout.dividers {
-        fill_rounded_rect(
-            pix,
-            dx,
-            layout.bar_y + 11.0,
-            1.0,
-            layout.bar_h - 22.0,
-            0.5,
-            theme.border,
-        );
+    // Dividers
+    cr.set_color(theme.border);
+    cr.set_line_width(1.0);
+    for &(dx, y0, y1) in &layout.v_dividers {
+        cr.move_to(dx + 0.5, y0);
+        cr.line_to(dx + 0.5, y1);
+        cr.stroke();
+    }
+    if let Some((x0, x1, y)) = layout.h_divider {
+        cr.move_to(x0, y + 0.5);
+        cr.line_to(x1, y + 0.5);
+        cr.stroke();
     }
 
     let hovered_item = hover.and_then(|(hx, hy)| layout.hit(hx, hy));
@@ -275,308 +229,396 @@ pub fn draw_toolbar(
             UiAction::Color(idx) => {
                 let c = PRESET_COLORS[idx];
                 let selected = canvas.color == c;
-                let cx = it.x + it.w * 0.5;
-                let cy = it.y + it.h * 0.5;
+                let (cx, cy) = (it.x + it.w * 0.5, it.y + it.h * 0.5);
                 if selected {
-                    draw_circle_stroke(pix, cx, cy, 9.5, 1.8, theme.accent);
+                    cr.arc(cx, cy, 8.8, 0.0, std::f64::consts::TAU);
+                    cr.set_color(theme.accent);
+                    cr.set_line_width(1.8);
+                    cr.stroke();
                 } else if is_hover {
-                    draw_circle_stroke(pix, cx, cy, 9.0, 1.2, theme.text_dim);
+                    cr.arc(cx, cy, 8.2, 0.0, std::f64::consts::TAU);
+                    cr.set_color(theme.text_dim);
+                    cr.set_line_width(1.2);
+                    cr.stroke();
                 }
-                draw_circle_fill(pix, cx, cy, 6.8, c);
-                draw_circle_stroke(pix, cx, cy, 6.8, 1.0, Rgba(128, 128, 128, 90));
+                cr.arc(cx, cy, 6.2, 0.0, std::f64::consts::TAU);
+                cr.set_color(c);
+                cr.fill_preserve();
+                cr.set_color(Rgba(128, 128, 128, 90));
+                cr.set_line_width(1.0);
+                cr.stroke();
+            }
+            UiAction::SizeBadge => {
+                if is_hover {
+                    cr.fill_rounded_rect(it.x, it.y + 3.0, it.w, it.h - 6.0, 6.0, theme.hover);
+                }
+                let val = if canvas.tool == Tool::Text {
+                    canvas.font_size.round() as u32
+                } else {
+                    canvas.stroke_width.round() as u32
+                };
+                cr.draw_text_centered(&format!("{val}px"), it.x + it.w * 0.5, it.y + it.h * 0.5, &theme.font_family, 11.5, theme.text);
             }
             _ => {
                 if is_active {
-                    fill_rounded_rect(pix, it.x, it.y, it.w, it.h, 8.0, theme.active_bg);
-                } else if it.action == UiAction::Save {
-                    let bg = if is_hover {
-                        theme.accent
-                    } else {
-                        theme.accent.with_alpha(225)
-                    };
-                    fill_rounded_rect(pix, it.x, it.y, it.w, it.h, 8.0, bg);
+                    cr.fill_rounded_rect(it.x, it.y, it.w, it.h, 7.0, theme.active_bg);
                 } else if is_hover && it.enabled {
-                    fill_rounded_rect(pix, it.x, it.y, it.w, it.h, 8.0, theme.hover);
+                    cr.fill_rounded_rect(it.x, it.y, it.w, it.h, 7.0, theme.hover);
                 }
 
                 let fg = if !it.enabled {
                     theme.text_dim.with_alpha(105)
-                } else if it.action == UiAction::Save {
-                    theme.accent_fg
                 } else if is_active {
                     theme.accent
                 } else {
                     theme.text
                 };
 
-                let cx = it.x + it.w * 0.5;
-                let cy = it.y + it.h * 0.5;
-                draw_icon(pix, it.action, cx, cy, fg, canvas, font);
+                draw_icon(cr, it.action, it.x + it.w * 0.5, it.y + it.h * 0.5, fg, canvas, &theme.font_family);
             }
         }
     }
 
-    // Hover tooltip above toolbar
     if let Some(it) = hovered_item {
-        let (tw, th) = font.measure(it.tip, 12.5);
+        let (tw, th) = cr.measure_text(it.tip, &theme.font_family, 12.0);
         let pw = tw + 16.0;
         let ph = th + 8.0;
-        let px = (it.x + it.w * 0.5 - pw * 0.5).clamp(8.0, (pix.width() as f32 - pw - 8.0).max(8.0));
+        let px = (it.x + it.w * 0.5 - pw * 0.5).clamp(8.0, (win_w - pw - 8.0).max(8.0));
         let py = (layout.bar_y - ph - 8.0).max(8.0);
-        fill_rounded_rect(pix, px, py, pw, ph, 7.0, theme.surface);
-        stroke_rounded_rect(pix, px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 7.0, 1.0, theme.border);
-        font.draw(pix, it.tip, px + 8.0, py + 4.0, 12.5, theme.text);
+        cr.fill_rounded_rect(px, py, pw, ph, 7.0, theme.surface);
+        cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 7.0, 1.0, theme.border);
+        cr.draw_text(it.tip, px + 8.0, py + 4.0, &theme.font_family, 12.0, theme.text);
     }
 }
 
-pub fn draw_toast(pix: &mut PixmapMut<'_>, msg: &str, theme: &Theme, font: &FontFace) {
-    let (tw, th) = font.measure(msg, 13.0);
+pub fn draw_toast(cr: &Context, msg: &str, theme: &Theme, win_w: f64) {
+    let (tw, th) = cr.measure_text(msg, &theme.font_family, 12.5);
     let pw = tw + 24.0;
     let ph = th + 12.0;
-    let px = ((pix.width() as f32 - pw) * 0.5).max(12.0);
-    let py = 16.0;
-    fill_rounded_rect(pix, px, py + 2.0, pw, ph, 10.0, Rgba(0, 0, 0, 65));
-    fill_rounded_rect(pix, px, py, pw, ph, 10.0, theme.surface);
-    stroke_rounded_rect(pix, px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 10.0, 1.0, theme.border);
-    font.draw(pix, msg, px + 12.0, py + 6.0, 13.0, theme.text);
+    let px = ((win_w - pw) * 0.5).max(12.0);
+    let py = 14.0;
+    cr.fill_rounded_rect(px, py + 2.0, pw, ph, 10.0, Rgba(0, 0, 0, 65));
+    cr.fill_rounded_rect(px, py, pw, ph, 10.0, theme.surface);
+    cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 10.0, 1.0, theme.border);
+    cr.draw_text(msg, px + 12.0, py + 6.0, &theme.font_family, 12.5, theme.text);
 }
 
-fn draw_icon(
-    pix: &mut PixmapMut<'_>,
-    action: UiAction,
-    cx: f32,
-    cy: f32,
-    fg: Rgba,
-    canvas: &Canvas,
-    font: &FontFace,
-) {
+fn draw_icon(cr: &Context, action: UiAction, cx: f64, cy: f64, fg: Rgba, canvas: &Canvas, font_family: &str) {
+    cr.set_color(fg);
+    cr.set_round_caps();
     match action {
         UiAction::Tool(Tool::Select) => {
-            // Pointer cursor arrow
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - 5.0, cy - 7.0);
-            pb.line_to(cx - 5.0, cy + 6.0);
-            pb.line_to(cx - 1.5, cy + 2.5);
-            pb.line_to(cx + 1.5, cy + 7.0);
-            pb.line_to(cx + 3.5, cy + 6.0);
-            pb.line_to(cx + 0.8, cy + 1.5);
-            pb.line_to(cx + 5.5, cy + 1.5);
-            pb.close();
-            fill_path(pix, pb, fg);
+            cr.new_path();
+            cr.move_to(cx - 4.5, cy - 6.5);
+            cr.line_to(cx - 4.5, cy + 5.5);
+            cr.line_to(cx - 1.2, cy + 2.2);
+            cr.line_to(cx + 1.5, cy + 6.5);
+            cr.line_to(cx + 3.2, cy + 5.5);
+            cr.line_to(cx + 0.8, cy + 1.3);
+            cr.line_to(cx + 5.0, cy + 1.3);
+            cr.close_path();
+            cr.fill();
         }
         UiAction::Tool(Tool::Crop) => {
-            stroke_segments(
-                pix,
-                &[
-                    (cx - 7.0, cy - 4.0, cx + 4.0, cy - 4.0),
-                    (cx + 4.0, cy - 4.0, cx + 4.0, cy + 7.0),
-                    (cx - 4.0, cy - 7.0, cx - 4.0, cy + 4.0),
-                    (cx - 4.0, cy + 4.0, cx + 7.0, cy + 4.0),
-                ],
-                1.7,
-                fg,
-            );
+            cr.set_line_width(1.6);
+            for (x0, y0, x1, y1) in [
+                (cx - 6.5, cy - 3.5, cx + 3.5, cy - 3.5),
+                (cx + 3.5, cy - 3.5, cx + 3.5, cy + 6.5),
+                (cx - 3.5, cy - 6.5, cx - 3.5, cy + 3.5),
+                (cx - 3.5, cy + 3.5, cx + 6.5, cy + 3.5),
+            ] {
+                cr.move_to(x0, y0);
+                cr.line_to(x1, y1);
+            }
+            cr.stroke();
         }
         UiAction::Tool(Tool::Brush) => {
-            // Smooth S-curve brush stroke
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - 6.5, cy + 5.0);
-            pb.cubic_to(cx - 3.0, cy - 6.0, cx + 2.0, cy + 6.0, cx + 6.5, cy - 5.0);
-            stroke_path(pix, pb, 2.0, fg);
+            cr.set_line_width(1.9);
+            cr.move_to(cx - 6.0, cy + 4.5);
+            cr.curve_to(cx - 2.5, cy - 5.5, cx + 2.0, cy + 5.5, cx + 6.0, cy - 4.5);
+            cr.stroke();
         }
         UiAction::Tool(Tool::Highlighter) => {
-            // Thick diagonal highlighter bar
-            stroke_segments(pix, &[(cx - 5.5, cy + 4.5, cx + 5.5, cy - 4.5)], 4.8, fg.with_alpha(170));
-            stroke_segments(pix, &[(cx - 6.0, cy + 6.5, cx + 6.0, cy + 6.5)], 1.5, fg);
+            cr.set_color(fg.with_alpha(165));
+            cr.set_line_width(4.4);
+            cr.move_to(cx - 5.0, cy + 4.0);
+            cr.line_to(cx + 5.0, cy - 4.0);
+            cr.stroke();
+            cr.set_color(fg);
+            cr.set_line_width(1.4);
+            cr.move_to(cx - 5.5, cy + 6.0);
+            cr.line_to(cx + 5.5, cy + 6.0);
+            cr.stroke();
         }
         UiAction::Tool(Tool::Arrow) => {
-            stroke_segments(
-                pix,
-                &[
-                    (cx - 6.0, cy + 6.0, cx + 5.5, cy - 5.5),
-                    (cx + 5.5, cy - 5.5, cx - 0.5, cy - 5.5),
-                    (cx + 5.5, cy - 5.5, cx + 5.5, cy + 0.5),
-                ],
-                1.8,
-                fg,
-            );
+            cr.set_line_width(1.7);
+            cr.move_to(cx - 5.5, cy + 5.5);
+            cr.line_to(cx + 5.0, cy - 5.0);
+            cr.move_to(cx - 0.5, cy - 5.0);
+            cr.line_to(cx + 5.0, cy - 5.0);
+            cr.line_to(cx + 5.0, cy + 0.5);
+            cr.stroke();
         }
         UiAction::Tool(Tool::Rect) => {
-            stroke_rounded_rect(pix, cx - 6.5, cy - 5.0, 13.0, 10.0, 1.5, 1.7, fg);
+            cr.stroke_rounded_rect(cx - 6.0, cy - 4.5, 12.0, 9.0, 1.5, 1.6, fg);
         }
         UiAction::Tool(Tool::Ellipse) => {
-            if let Some(r) = Rect::from_xywh(cx - 7.0, cy - 5.2, 14.0, 10.4)
-                && let Some(p) = PathBuilder::from_oval(r)
-            {
-                let mut paint = Paint::default();
-                paint.set_color(fg.to_skia());
-                paint.anti_alias = true;
-                let st = Stroke { width: 1.7, ..Stroke::default() };
-                pix.stroke_path(&p, &paint, &st, Transform::identity(), None);
-            }
+            cr.save();
+            cr.translate(cx, cy);
+            cr.scale(6.5, 4.8);
+            cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+            cr.restore();
+            cr.set_line_width(1.6);
+            cr.stroke();
         }
         UiAction::Tool(Tool::Line) => {
-            stroke_segments(pix, &[(cx - 6.5, cy + 5.5, cx + 6.5, cy - 5.5)], 1.8, fg);
+            cr.set_line_width(1.7);
+            cr.move_to(cx - 6.0, cy + 5.0);
+            cr.line_to(cx + 6.0, cy - 5.0);
+            cr.stroke();
         }
         UiAction::Tool(Tool::Mosaic) => {
-            // 3x3 checker grid
-            let s = 4.0;
+            let s = 3.8;
             for gy in 0..3 {
                 for gx in 0..3 {
                     if (gx + gy) % 2 == 0 {
-                        let x = cx - 6.0 + gx as f32 * s;
-                        let y = cy - 6.0 + gy as f32 * s;
-                        fill_rounded_rect(pix, x, y, s, s, 0.5, fg);
+                        cr.rectangle(cx - 5.7 + gx as f64 * s, cy - 5.7 + gy as f64 * s, s, s);
                     }
                 }
             }
+            cr.fill();
         }
         UiAction::Tool(Tool::Blur) => {
-            // Concentric droplet/blur rings
-            draw_circle_stroke(pix, cx, cy, 6.2, 1.4, fg.with_alpha(120));
-            draw_circle_stroke(pix, cx, cy, 3.6, 1.4, fg.with_alpha(190));
-            draw_circle_fill(pix, cx, cy, 1.6, fg);
+            cr.set_line_width(1.3);
+            cr.set_color(fg.with_alpha(115));
+            cr.arc(cx, cy, 5.8, 0.0, std::f64::consts::TAU);
+            cr.stroke();
+            cr.set_color(fg.with_alpha(185));
+            cr.arc(cx, cy, 3.4, 0.0, std::f64::consts::TAU);
+            cr.stroke();
+            cr.set_color(fg);
+            cr.arc(cx, cy, 1.5, 0.0, std::f64::consts::TAU);
+            cr.fill();
         }
         UiAction::Tool(Tool::Marker) => {
-            draw_circle_stroke(pix, cx, cy, 6.8, 1.6, fg);
-            font.draw_centered(pix, "1", cx, cy, 10.5, fg);
+            cr.set_line_width(1.5);
+            cr.arc(cx, cy, 6.4, 0.0, std::f64::consts::TAU);
+            cr.stroke();
+            cr.draw_text_centered("1", cx, cy, font_family, 9.5, fg);
         }
         UiAction::Tool(Tool::Text) => {
-            font.draw_centered(pix, "T", cx, cy, 15.0, fg);
+            cr.draw_text_centered("T", cx, cy, font_family, 14.0, fg);
         }
-        UiAction::CycleWidth => {
-            let r = match canvas.stroke_width as u32 {
-                0..=2 => 2.5,
-                3..=5 => 4.2,
-                6..=10 => 6.0,
-                _ => 7.5,
-            };
-            draw_circle_fill(pix, cx, cy, r, fg);
+        UiAction::SizeDown => {
+            cr.set_line_width(1.7);
+            cr.move_to(cx - 4.0, cy);
+            cr.line_to(cx + 4.0, cy);
+            cr.stroke();
+        }
+        UiAction::SizeUp => {
+            cr.set_line_width(1.7);
+            cr.move_to(cx - 4.0, cy);
+            cr.line_to(cx + 4.0, cy);
+            cr.move_to(cx, cy - 4.0);
+            cr.line_to(cx, cy + 4.0);
+            cr.stroke();
         }
         UiAction::ToggleFill => {
             if canvas.filled {
-                fill_rounded_rect(pix, cx - 6.0, cy - 5.0, 12.0, 10.0, 2.0, fg);
+                cr.fill_rounded_rect(cx - 5.5, cy - 4.5, 11.0, 9.0, 2.0, fg);
             } else {
-                stroke_rounded_rect(pix, cx - 6.0, cy - 5.0, 12.0, 10.0, 2.0, 1.6, fg);
-                stroke_segments(pix, &[(cx - 5.0, cy + 4.0, cx + 5.0, cy - 4.0)], 1.3, fg);
+                cr.stroke_rounded_rect(cx - 5.5, cy - 4.5, 11.0, 9.0, 2.0, 1.5, fg);
+                cr.set_line_width(1.2);
+                cr.move_to(cx - 4.5, cy + 3.5);
+                cr.line_to(cx + 4.5, cy - 3.5);
+                cr.stroke();
             }
         }
         UiAction::Undo => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - 5.5, cy - 1.5);
-            pb.line_to(cx + 2.0, cy - 1.5);
-            pb.cubic_to(cx + 6.5, cy - 1.5, cx + 6.5, cy + 5.0, cx + 2.0, cy + 5.0);
-            pb.line_to(cx - 2.0, cy + 5.0);
-            stroke_path(pix, pb, 1.7, fg);
-            stroke_segments(
-                pix,
-                &[
-                    (cx - 5.5, cy - 1.5, cx - 2.0, cy - 5.0),
-                    (cx - 5.5, cy - 1.5, cx - 2.0, cy + 2.0),
-                ],
-                1.7,
-                fg,
-            );
+            cr.set_line_width(1.6);
+            cr.move_to(cx - 5.0, cy - 1.5);
+            cr.line_to(cx + 2.0, cy - 1.5);
+            cr.curve_to(cx + 6.0, cy - 1.5, cx + 6.0, cy + 4.5, cx + 2.0, cy + 4.5);
+            cr.line_to(cx - 2.0, cy + 4.5);
+            cr.move_to(cx - 5.0, cy - 1.5);
+            cr.line_to(cx - 1.8, cy - 4.5);
+            cr.move_to(cx - 5.0, cy - 1.5);
+            cr.line_to(cx - 1.8, cy + 1.5);
+            cr.stroke();
         }
         UiAction::Redo => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx + 5.5, cy - 1.5);
-            pb.line_to(cx - 2.0, cy - 1.5);
-            pb.cubic_to(cx - 6.5, cy - 1.5, cx - 6.5, cy + 5.0, cx - 2.0, cy + 5.0);
-            pb.line_to(cx + 2.0, cy + 5.0);
-            stroke_path(pix, pb, 1.7, fg);
-            stroke_segments(
-                pix,
-                &[
-                    (cx + 5.5, cy - 1.5, cx + 2.0, cy - 5.0),
-                    (cx + 5.5, cy - 1.5, cx + 2.0, cy + 2.0),
-                ],
-                1.7,
-                fg,
-            );
+            cr.set_line_width(1.6);
+            cr.move_to(cx + 5.0, cy - 1.5);
+            cr.line_to(cx - 2.0, cy - 1.5);
+            cr.curve_to(cx - 6.0, cy - 1.5, cx - 6.0, cy + 4.5, cx - 2.0, cy + 4.5);
+            cr.line_to(cx + 2.0, cy + 4.5);
+            cr.move_to(cx + 5.0, cy - 1.5);
+            cr.line_to(cx + 1.8, cy - 4.5);
+            cr.move_to(cx + 5.0, cy - 1.5);
+            cr.line_to(cx + 1.8, cy + 1.5);
+            cr.stroke();
         }
-        UiAction::Copy => {
-            stroke_rounded_rect(pix, cx - 2.5, cy - 5.5, 8.5, 9.5, 1.5, 1.5, fg);
-            stroke_segments(
-                pix,
-                &[
-                    (cx - 2.5, cy - 2.5, cx - 5.5, cy - 2.5),
-                    (cx - 5.5, cy - 2.5, cx - 5.5, cy + 6.0),
-                    (cx - 5.5, cy + 6.0, cx + 2.5, cy + 6.0),
-                    (cx + 2.5, cy + 6.0, cx + 2.5, cy + 4.0),
-                ],
-                1.5,
-                fg,
-            );
-        }
-        UiAction::Save => {
-            // Download / save arrow into tray
-            stroke_segments(
-                pix,
-                &[
-                    (cx, cy - 6.0, cx, cy + 2.5),
-                    (cx, cy + 2.5, cx - 3.5, cy - 1.0),
-                    (cx, cy + 2.5, cx + 3.5, cy - 1.0),
-                    (cx - 6.0, cy + 3.0, cx - 6.0, cy + 6.0),
-                    (cx - 6.0, cy + 6.0, cx + 6.0, cy + 6.0),
-                    (cx + 6.0, cy + 6.0, cx + 6.0, cy + 3.0),
-                ],
-                1.7,
-                fg,
-            );
-        }
-        UiAction::Color(_) => {}
+        UiAction::Color(_) | UiAction::SizeBadge => {}
     }
 }
 
-fn fill_path(pix: &mut PixmapMut<'_>, pb: PathBuilder, color: Rgba) {
-    if let Some(p) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(color.to_skia());
-        paint.anti_alias = true;
-        pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    Copy,
+    Save,
+    SaveAs,
+    Undo,
+    Redo,
+    ToggleToolbar,
+    ResetView,
 }
 
-fn stroke_path(pix: &mut PixmapMut<'_>, pb: PathBuilder, width: f32, color: Rgba) {
-    if let Some(p) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(color.to_skia());
-        paint.anti_alias = true;
-        let st = Stroke {
-            width,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
+#[derive(Clone, Debug)]
+pub struct MenuItem {
+    pub y: f64,
+    pub h: f64,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub action: MenuAction,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenu {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub items: Vec<MenuItem>,
+    pub dividers: Vec<f64>,
+}
+
+impl ContextMenu {
+    pub fn open(
+        anchor_x: f64,
+        anchor_y: f64,
+        win_w: f64,
+        win_h: f64,
+        can_undo: bool,
+        can_redo: bool,
+        show_toolbar: bool,
+    ) -> Self {
+        let w = 204.0;
+        let pad_y = 6.0;
+        let item_h = 30.0;
+        let div_h = 9.0;
+
+        let mut items = Vec::with_capacity(7);
+        let mut dividers = Vec::new();
+        let mut cy = pad_y;
+
+        for (label, shortcut, action, enabled) in [
+            ("复制图片", "Ctrl+C", MenuAction::Copy, true),
+            ("保存...", "Ctrl+S", MenuAction::Save, true),
+            ("另存为...", "Ctrl+Shift+S", MenuAction::SaveAs, true),
+        ] {
+            items.push(MenuItem { y: cy, h: item_h, label, shortcut, action, enabled });
+            cy += item_h;
+        }
+
+        dividers.push(cy + div_h * 0.5);
+        cy += div_h;
+
+        for (label, shortcut, action, enabled) in [
+            ("撤销", "Ctrl+Z", MenuAction::Undo, can_undo),
+            ("重做", "Ctrl+Y", MenuAction::Redo, can_redo),
+        ] {
+            items.push(MenuItem { y: cy, h: item_h, label, shortcut, action, enabled });
+            cy += item_h;
+        }
+
+        dividers.push(cy + div_h * 0.5);
+        cy += div_h;
+
+        for (label, shortcut, action, enabled) in [
+            (if show_toolbar { "隐藏工具栏" } else { "显示工具栏" }, "Tab", MenuAction::ToggleToolbar, true),
+            ("重置视图", "0", MenuAction::ResetView, true),
+        ] {
+            items.push(MenuItem { y: cy, h: item_h, label, shortcut, action, enabled });
+            cy += item_h;
+        }
+
+        let h = cy + pad_y;
+        let x = if anchor_x + w + 8.0 <= win_w {
+            anchor_x
+        } else {
+            (anchor_x - w).max(8.0)
         };
-        pix.stroke_path(&p, &paint, &st, Transform::identity(), None);
+        let y = if anchor_y + h + 8.0 <= win_h {
+            anchor_y
+        } else {
+            (anchor_y - h).max(8.0)
+        };
+
+        Self { x, y, w, h, items, dividers }
+    }
+
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+
+    pub fn hit(&self, px: f64, py: f64) -> Option<&MenuItem> {
+        if !self.contains(px, py) {
+            return None;
+        }
+        let ly = py - self.y;
+        self.items.iter().find(|it| ly >= it.y && ly < it.y + it.h)
     }
 }
 
-fn stroke_segments(pix: &mut PixmapMut<'_>, segs: &[(f32, f32, f32, f32)], width: f32, color: Rgba) {
-    let mut pb = PathBuilder::new();
-    for &(x0, y0, x1, y1) in segs {
-        pb.move_to(x0, y0);
-        pb.line_to(x1, y1);
-    }
-    stroke_path(pix, pb, width, color);
-}
+pub fn draw_context_menu(cr: &Context, menu: &ContextMenu, theme: &Theme, hover: Option<(f64, f64)>) {
+    cr.fill_rounded_rect(
+        menu.x - 2.0,
+        menu.y + 4.0,
+        menu.w + 4.0,
+        menu.h + 2.0,
+        12.0,
+        Rgba(0, 0, 0, if theme.dark { 110 } else { 42 }),
+    );
+    cr.fill_rounded_rect(menu.x, menu.y, menu.w, menu.h, 10.0, theme.surface);
+    cr.stroke_rounded_rect(menu.x + 0.5, menu.y + 0.5, menu.w - 1.0, menu.h - 1.0, 10.0, 1.0, theme.border);
 
-fn draw_circle_fill(pix: &mut PixmapMut<'_>, cx: f32, cy: f32, r: f32, color: Rgba) {
-    if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
-        let mut paint = Paint::default();
-        paint.set_color(color.to_skia());
-        paint.anti_alias = true;
-        pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    cr.set_color(theme.border);
+    cr.set_line_width(1.0);
+    for &dy in &menu.dividers {
+        let y = menu.y + dy + 0.5;
+        cr.move_to(menu.x + 10.0, y);
+        cr.line_to(menu.x + menu.w - 10.0, y);
+        cr.stroke();
     }
-}
 
-fn draw_circle_stroke(pix: &mut PixmapMut<'_>, cx: f32, cy: f32, r: f32, width: f32, color: Rgba) {
-    if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
-        let mut paint = Paint::default();
-        paint.set_color(color.to_skia());
-        paint.anti_alias = true;
-        let st = Stroke { width, ..Stroke::default() };
-        pix.stroke_path(&p, &paint, &st, Transform::identity(), None);
+    let hovered = hover.and_then(|(hx, hy)| menu.hit(hx, hy)).map(|it| it.action);
+    for it in &menu.items {
+        let iy = menu.y + it.y;
+        if it.enabled && hovered == Some(it.action) {
+            cr.fill_rounded_rect(menu.x + 5.0, iy + 2.0, menu.w - 10.0, it.h - 4.0, 6.0, theme.hover);
+        }
+        let fg = if it.enabled {
+            theme.text
+        } else {
+            theme.text_dim.with_alpha(110)
+        };
+        let sc_fg = if it.enabled {
+            theme.text_dim
+        } else {
+            theme.text_dim.with_alpha(80)
+        };
+        let (_, lh) = cr.measure_text(it.label, &theme.font_family, 12.5);
+        cr.draw_text(it.label, menu.x + 14.0, iy + (it.h - lh) * 0.5, &theme.font_family, 12.5, fg);
+
+        let (sw, sh) = cr.measure_text(it.shortcut, &theme.font_family, 11.0);
+        cr.draw_text(
+            it.shortcut,
+            menu.x + menu.w - 14.0 - sw,
+            iy + (it.h - sh) * 0.5,
+            &theme.font_family,
+            11.0,
+            sc_fg,
+        );
     }
 }

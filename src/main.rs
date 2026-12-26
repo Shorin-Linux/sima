@@ -1,963 +1,1149 @@
 mod canvas;
 mod cli;
-mod font;
+mod ffi;
 mod io;
 mod theme;
 mod ui;
+mod wayland;
 
-use std::num::NonZeroU32;
-use std::rc::Rc;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use softbuffer::{Context, Surface};
-use tiny_skia::{
-    FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
-};
-use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
+use canvas::{Annotation, Canvas, PRESET_COLORS, Pt, Tool, draw_annotation, snap_angle, snap_square};
+use cli::{Config, ParseResult, parse_args, resolve_output_path};
+use ffi::{Context, Surface};
+use theme::{Rgba, Theme};
+use ui::{ContextMenu, MenuAction, ToolbarLayout, UiAction, draw_context_menu, draw_toast, draw_toolbar};
+use wayland::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorShape, WaylandWindow, WlEvent};
 
-use crate::canvas::{
-    Annotation, Canvas, PRESET_COLORS, Pt, Tool, fill_rounded_rect, snap_angle, snap_square,
-    stroke_rounded_rect,
-};
-use crate::cli::{Config, ParseResult, parse_args, resolve_output_path};
-use crate::font::FontFace;
-use crate::theme::{Rgba, Theme};
-use crate::ui::{ToolbarLayout, UiAction, draw_toast, draw_toolbar};
+// Standard XKB keysyms
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_TAB: u32 = 0xff09;
+const XK_RETURN: u32 = 0xff0d;
+const XK_ESCAPE: u32 = 0xff1b;
+const XK_DELETE: u32 = 0xffff;
+const XK_KP_ENTER: u32 = 0xff8d;
+const XK_SPACE: u32 = 0x0020;
 
-const WIDTH_STEPS: [f32; 4] = [2.0, 4.0, 8.0, 14.0];
+const MIN_STROKE: f64 = 1.0;
+const MAX_STROKE: f64 = 48.0;
+const MIN_FONT: f64 = 12.0;
+const MAX_FONT: f64 = 96.0;
 
-struct App {
-    cfg: Config,
-    title: String,
-    window: Option<Rc<Window>>,
-    surface: Option<Surface<Rc<Window>, Rc<Window>>>,
-    canvas: Canvas,
-    theme: Theme,
-    font: FontFace,
-
-    /// Cached rendered cropped image + committed annotations (rebuilt only when `dirty_version` changes).
-    cached_doc: Option<(u64, Pixmap)>,
-    /// Reusable window-sized framebuffer for tiny-skia rendering.
-    frame_pix: Option<Pixmap>,
-
-    // Viewport state (image-to-window transform)
-    zoom: f32,
-    pan_x: f32,
-    pan_y: f32,
-    fit_on_resize: bool,
-
-    // Input state
-    mods: ModifiersState,
-    cursor_pos: Option<(f32, f32)>,
-    space_down: bool,
-    panning: Option<(f32, f32, f32, f32)>, // (start_wx, start_wy, start_pan_x, start_pan_y)
-    dragging_sel: Option<(usize, Pt, bool)>, // (idx, last_base_pt, pushed_undo)
-    drawing: bool,
-    typing_text: bool,
-    ime_preedit: String,
-    show_toolbar: bool,
-
-    // Toast & live theme check
-    toast: Option<(String, Instant)>,
-    last_theme_check: Instant,
+struct View {
+    zoom: f64,
+    pan_x: f64,
+    pan_y: f64,
+    fitted: bool,
 }
 
-impl App {
-    fn new(cfg: Config, img: image::RgbaImage, source_name: String) -> Self {
-        let tool = cfg.initial_tool;
+impl View {
+    fn new() -> Self {
         Self {
-            cfg,
-            title: format!("sima — {source_name}"),
-            window: None,
-            surface: None,
-            canvas: Canvas::new(img, tool),
-            theme: Theme::load(),
-            font: FontFace::load_system(),
-            cached_doc: None,
-            frame_pix: None,
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
-            fit_on_resize: true,
-            mods: ModifiersState::empty(),
-            cursor_pos: None,
-            space_down: false,
-            panning: None,
-            dragging_sel: None,
-            drawing: false,
-            typing_text: false,
-            ime_preedit: String::new(),
+            fitted: false,
+        }
+    }
+
+    fn fit(&mut self, win_w: f64, win_h: f64, img_w: f64, img_h: f64, bottom_reserve: f64) {
+        let pad_x = 24.0;
+        let pad_top = 18.0;
+        let avail_w = (win_w - pad_x * 2.0).max(64.0);
+        let avail_h = (win_h - pad_top - bottom_reserve).max(64.0);
+        let z = (avail_w / img_w.max(1.0)).min(avail_h / img_h.max(1.0)).min(1.0);
+        self.zoom = z.clamp(0.05, 16.0);
+        self.pan_x = (win_w - img_w * self.zoom) * 0.5;
+        self.pan_y = pad_top + (avail_h - img_h * self.zoom) * 0.5;
+        self.fitted = true;
+    }
+
+    fn screen_to_img(&self, sx: f64, sy: f64) -> Pt {
+        Pt::new((sx - self.pan_x) / self.zoom, (sy - self.pan_y) / self.zoom)
+    }
+
+    fn img_to_screen(&self, p: Pt) -> (f64, f64) {
+        (self.pan_x + p.x * self.zoom, self.pan_y + p.y * self.zoom)
+    }
+
+    fn zoom_at(&mut self, sx: f64, sy: f64, factor: f64) {
+        let old = self.zoom;
+        let new_z = (old * factor).clamp(0.1, 16.0);
+        let ratio = new_z / old;
+        self.pan_x = sx - (sx - self.pan_x) * ratio;
+        self.pan_y = sy - (sy - self.pan_y) * ratio;
+        self.zoom = new_z;
+    }
+}
+
+enum SaveDialogMsg {
+    Picked(PathBuf),
+    Canceled,
+    Error(String),
+}
+
+struct TextEdit {
+    pos: Pt,
+    text: String,
+    preedit: String,
+    color: Rgba,
+    size: f64,
+    with_bg: bool,
+}
+
+struct App {
+    cfg: Config,
+    title_base: String,
+    canvas: Canvas,
+    text_edit: Option<TextEdit>,
+    theme: Theme,
+    view: View,
+    cached_cropped: Option<Surface>,
+    show_toolbar: bool,
+    context_menu: Option<ContextMenu>,
+
+    // Pointer & interaction state
+    pointer: Option<(f64, f64)>,
+    left_down: bool,
+    panning: bool,
+    pan_last: (f64, f64),
+    space_down: bool,
+    shift_down: bool,
+    dragging_ann: Option<(usize, Pt)>,
+    drag_start_base: Option<Pt>,
+
+    // Save path state & async native file chooser
+    saved_path: Option<PathBuf>,
+    save_dialog_rx: Option<Receiver<SaveDialogMsg>>,
+
+    // Toast & lifecycle
+    toast: Option<(String, Instant)>,
+    last_theme_check: Instant,
+    dirty: bool,
+    should_exit: bool,
+}
+
+impl App {
+    fn new(cfg: Config, base: Surface, title_base: String) -> Self {
+        let initial_tool = cfg.initial_tool;
+        Self {
+            cfg,
+            title_base,
+            canvas: Canvas::new(base, initial_tool),
+            text_edit: None,
+            theme: Theme::load(),
+            view: View::new(),
+            cached_cropped: None,
             show_toolbar: true,
+            context_menu: None,
+            pointer: None,
+            left_down: false,
+            panning: false,
+            pan_last: (0.0, 0.0),
+            space_down: false,
+            shift_down: false,
+            dragging_ann: None,
+            drag_start_base: None,
+            saved_path: None,
+            save_dialog_rx: None,
             toast: None,
             last_theme_check: Instant::now(),
+            dirty: true,
+            should_exit: false,
         }
+    }
+
+    fn invalidate_cache(&mut self) {
+        self.cached_cropped = None;
+        self.dirty = true;
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now() + Duration::from_millis(1800)));
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_millis(2200)));
+        self.dirty = true;
     }
 
-    fn win_size(&self) -> (f32, f32) {
-        self.window
-            .as_ref()
-            .map(|w| {
-                let s = w.inner_size();
-                (s.width.max(1) as f32, s.height.max(1) as f32)
-            })
-            .unwrap_or((960.0, 640.0))
+    fn bottom_reserve(&self, win_w: f64, win_h: f64) -> f64 {
+        if !self.show_toolbar {
+            return 18.0;
+        }
+        let layout = ToolbarLayout::build(win_w, win_h, self.canvas.can_undo(), self.canvas.can_redo());
+        layout.bar_h + 26.0
     }
 
-    fn fit_view(&mut self) {
-        let (ww, wh) = self.win_size();
+    fn ensure_fit(&mut self, win_w: f64, win_h: f64) {
+        if !self.view.fitted {
+            let (iw, ih) = self.canvas.img_size();
+            let reserve = self.bottom_reserve(win_w, win_h);
+            self.view.fit(win_w, win_h, iw as f64, ih as f64, reserve);
+        }
+    }
+
+    fn reset_view(&mut self, win_w: f64, win_h: f64) {
         let (iw, ih) = self.canvas.img_size();
-        let pad_x = 32.0;
-        let pad_top = 24.0;
-        let pad_bot = if self.show_toolbar { 76.0 } else { 24.0 };
-        let avail_w = (ww - pad_x * 2.0).max(64.0);
-        let avail_h = (wh - pad_top - pad_bot).max(64.0);
-        let z = (avail_w / iw as f32).min(avail_h / ih as f32).min(1.0);
-        self.zoom = z.max(0.05);
-        self.pan_x = (ww - iw as f32 * self.zoom) * 0.5;
-        self.pan_y = pad_top + (avail_h - ih as f32 * self.zoom) * 0.5;
+        let reserve = self.bottom_reserve(win_w, win_h);
+        self.view.fit(win_w, win_h, iw as f64, ih as f64, reserve);
+        self.dirty = true;
     }
 
-    /// Convert window physical pixel coordinates -> cropped-image coordinates.
-    fn win_to_crop(&self, wx: f32, wy: f32) -> Pt {
-        Pt::new((wx - self.pan_x) / self.zoom, (wy - self.pan_y) / self.zoom)
+    fn screen_to_base(&self, sx: f64, sy: f64) -> Pt {
+        let img = self.view.screen_to_img(sx, sy);
+        Pt::new(img.x + self.canvas.crop.x as f64, img.y + self.canvas.crop.y as f64)
     }
 
-    /// Convert window physical pixel coordinates -> base-image coordinates.
-    fn win_to_base(&self, wx: f32, wy: f32) -> Pt {
-        let c = self.win_to_crop(wx, wy);
-        Pt::new(c.x + self.canvas.crop.x as f32, c.y + self.canvas.crop.y as f32)
+    fn toolbar(&self, win_w: f64, win_h: f64) -> ToolbarLayout {
+        ToolbarLayout::build(win_w, win_h, self.canvas.can_undo(), self.canvas.can_redo())
     }
 
-    fn set_tool(&mut self, t: Tool) {
-        if self.typing_text {
-            self.finish_text(true);
-        }
-        if self.canvas.pending_crop.is_some() && t != Tool::Crop {
-            self.canvas.pending_crop = None;
-        }
-        self.canvas.tool = t;
-        if t != Tool::Select {
-            self.canvas.selected = None;
-        }
-        self.update_cursor();
-        self.request_redraw();
-    }
-
-    fn update_cursor(&self) {
-        let Some(w) = &self.window else { return };
-        let icon = if self.panning.is_some() {
-            CursorIcon::Grabbing
-        } else if self.space_down {
-            CursorIcon::Grab
-        } else {
-            match self.canvas.tool {
-                Tool::Select => CursorIcon::Default,
-                Tool::Text => CursorIcon::Text,
-                _ => CursorIcon::Crosshair,
+    fn adjust_size(&mut self, delta: f64) {
+        if self.canvas.tool == Tool::Text {
+            self.canvas.font_size = (self.canvas.font_size + delta * 2.0).clamp(MIN_FONT, MAX_FONT);
+            if let Some(te) = self.text_edit.as_mut() {
+                te.size = self.canvas.font_size;
             }
-        };
-        w.set_cursor(icon);
-    }
-
-    fn start_text_at(&mut self, base_pt: Pt) {
-        if self.typing_text {
-            self.finish_text(true);
-        }
-        self.canvas.active = Some(Annotation::Text {
-            pos: base_pt,
-            text: String::new(),
-            color: self.canvas.color,
-            size: self.canvas.font_size,
-            with_bg: self.canvas.filled,
-        });
-        self.typing_text = true;
-        self.ime_preedit.clear();
-        if let Some(w) = &self.window {
-            w.set_ime_allowed(true);
-            let wx = (base_pt.x - self.canvas.crop.x as f32) * self.zoom + self.pan_x;
-            let wy = (base_pt.y - self.canvas.crop.y as f32) * self.zoom + self.pan_y;
-            w.set_ime_cursor_area(LogicalPosition::new(wx as f64, wy as f64), LogicalSize::new(120.0, 32.0));
-        }
-    }
-
-    fn finish_text(&mut self, commit: bool) {
-        self.typing_text = false;
-        self.ime_preedit.clear();
-        if let Some(w) = &self.window {
-            w.set_ime_allowed(false);
-        }
-        if commit {
-            self.canvas.commit_active();
+            self.show_toast(format!("字号 {}px", self.canvas.font_size.round() as u32));
         } else {
-            self.canvas.active = None;
+            let step = if self.canvas.stroke_width >= 12.0 { delta * 2.0 } else { delta };
+            self.canvas.stroke_width = (self.canvas.stroke_width + step).clamp(MIN_STROKE, MAX_STROKE);
+            self.show_toast(format!("画笔粗细 {}px", self.canvas.stroke_width.round() as u32));
+        }
+        self.dirty = true;
+    }
+
+    fn cycle_size(&mut self) {
+        if self.canvas.tool == Tool::Text {
+            let presets = [16.0, 22.0, 28.0, 36.0, 48.0];
+            let next = presets
+                .iter()
+                .copied()
+                .find(|&p| p > self.canvas.font_size + 0.5)
+                .unwrap_or(presets[0]);
+            self.canvas.font_size = next;
+            if let Some(te) = self.text_edit.as_mut() {
+                te.size = next;
+            }
+            self.show_toast(format!("字号 {}px", next as u32));
+        } else {
+            let presets = [2.0, 4.0, 8.0, 14.0, 24.0];
+            let next = presets
+                .iter()
+                .copied()
+                .find(|&p| p > self.canvas.stroke_width + 0.5)
+                .unwrap_or(presets[0]);
+            self.canvas.stroke_width = next;
+            self.show_toast(format!("画笔粗细 {}px", next as u32));
+        }
+        self.dirty = true;
+    }
+
+    fn commit_text_edit(&mut self, win: &mut WaylandWindow) {
+        if let Some(te) = self.text_edit.take() {
+            let content = te.text.trim_end().to_string();
+            if !content.is_empty() {
+                self.canvas.push_undo();
+                self.canvas.annotations.push(Annotation::Text {
+                    pos: te.pos,
+                    text: content,
+                    color: te.color,
+                    size: te.size,
+                    with_bg: te.with_bg,
+                });
+                self.invalidate_cache();
+            } else {
+                self.dirty = true;
+            }
+        }
+        win.set_ime(false, None);
+    }
+
+    fn update_ime_rect(&self, win: &mut WaylandWindow) {
+        if let Some(te) = self.text_edit.as_ref() {
+            let img_pt = Pt::new(
+                te.pos.x - self.canvas.crop.x as f64,
+                te.pos.y - self.canvas.crop.y as f64,
+            );
+            let (sx, sy) = self.view.img_to_screen(img_pt);
+            let h = (te.size * self.view.zoom).clamp(16.0, 120.0) as i32;
+            win.set_ime(true, Some((sx.round() as i32, sy.round() as i32, 2, h)));
         }
     }
 
-    fn do_copy(&mut self, event_loop: &ActiveEventLoop) {
-        if self.typing_text {
-            self.finish_text(true);
+    fn set_tool(&mut self, tool: Tool, win: &mut WaylandWindow) {
+        if self.canvas.tool == tool {
+            return;
         }
-        let img = self.canvas.render_export(&self.font);
-        match io::copy_image(&img, self.cfg.copy_command.as_deref()) {
+        self.commit_text_edit(win);
+        self.canvas.pending_crop = None;
+        self.canvas.active = None;
+        self.canvas.selected = None;
+        self.canvas.tool = tool;
+        self.dirty = true;
+    }
+
+    fn do_copy(&mut self, win: &mut WaylandWindow) {
+        self.commit_text_edit(win);
+        let surf = self.canvas.render_cropped(&self.theme.font_family);
+        match io::copy_surface(&surf, self.cfg.copy_command.as_deref()) {
             Ok(()) => {
-                io::notify(self.cfg.disable_notifications, "sima", "已复制到剪贴板");
+                io::notify(self.cfg.disable_notifications, "sima", "已复制标注图片到剪贴板");
+                self.show_toast("已复制到剪贴板");
                 if self.cfg.early_exit {
-                    event_loop.exit();
-                } else {
-                    self.show_toast("已复制到剪贴板");
+                    self.should_exit = true;
                 }
             }
             Err(e) => self.show_toast(e),
         }
     }
 
-    fn do_save(&mut self, event_loop: &ActiveEventLoop) {
-        if self.typing_text {
-            self.finish_text(true);
-        }
-        let path = resolve_output_path(self.cfg.output_filename.as_deref());
-        let img = self.canvas.render_export(&self.font);
-        match io::save_image(&img, &path) {
+    fn save_to_path(&mut self, path: &PathBuf, win: &mut WaylandWindow) {
+        self.commit_text_edit(win);
+        let surf = self.canvas.render_cropped(&self.theme.font_family);
+        match io::save_surface(&surf, path) {
             Ok(()) => {
-                let name = path
+                self.saved_path = Some(path.clone());
+                let display = path
                     .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                io::notify(self.cfg.disable_notifications, "sima", &format!("已保存到 {name}"));
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                io::notify(
+                    self.cfg.disable_notifications,
+                    "sima",
+                    &format!("已保存到 {}", path.display()),
+                );
+                self.show_toast(format!("已保存: {display}"));
                 if self.cfg.early_exit {
-                    event_loop.exit();
-                } else {
-                    self.show_toast(format!("已保存到 {name}"));
+                    self.should_exit = true;
                 }
             }
             Err(e) => self.show_toast(e),
         }
     }
 
-    fn handle_ui_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
-        match action {
-            UiAction::Tool(t) => self.set_tool(t),
-            UiAction::Color(i) => {
-                self.canvas.color = PRESET_COLORS[i];
-                if let Some(Annotation::Text { color, .. }) = &mut self.canvas.active {
-                    *color = self.canvas.color;
+    fn trigger_save(&mut self, force_dialog: bool, win: &mut WaylandWindow) {
+        self.commit_text_edit(win);
+        if !force_dialog {
+            if let Some(tpl) = self.cfg.output_filename.as_deref() {
+                let path = resolve_output_path(Some(tpl));
+                self.save_to_path(&path, win);
+                return;
+            }
+            if let Some(existing) = self.saved_path.clone() {
+                self.save_to_path(&existing, win);
+                return;
+            }
+        }
+
+        if self.save_dialog_rx.is_some() {
+            return;
+        }
+        let default_path = self
+            .saved_path
+            .clone()
+            .unwrap_or_else(|| resolve_output_path(self.cfg.output_filename.as_deref()));
+
+        let (tx, rx) = mpsc::channel();
+        self.save_dialog_rx = Some(rx);
+        std::thread::spawn(move || {
+            let msg = match io::pick_save_path(&default_path) {
+                Ok(Some(p)) => SaveDialogMsg::Picked(p),
+                Ok(None) => SaveDialogMsg::Canceled,
+                Err(e) => SaveDialogMsg::Error(e),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn poll_save_dialog(&mut self, win: &mut WaylandWindow) {
+        let Some(rx) = self.save_dialog_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(SaveDialogMsg::Picked(path)) => {
+                self.save_dialog_rx = None;
+                self.save_to_path(&path, win);
+            }
+            Ok(SaveDialogMsg::Canceled) => {
+                self.save_dialog_rx = None;
+            }
+            Ok(SaveDialogMsg::Error(e)) => {
+                self.save_dialog_rx = None;
+                // Fallback to default output path if no GUI file chooser exists
+                let fallback = resolve_output_path(None);
+                self.save_to_path(&fallback, win);
+                let _ = e;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.save_dialog_rx = None;
+            }
+        }
+    }
+
+    fn compute_cursor(&self, win_w: f64, win_h: f64) -> CursorShape {
+        if self.panning {
+            return CursorShape::Grabbing;
+        }
+        if self.space_down {
+            return CursorShape::Grab;
+        }
+        let Some((px, py)) = self.pointer else {
+            return CursorShape::Default;
+        };
+        if let Some(menu) = self.context_menu.as_ref() {
+            if let Some(it) = menu.hit(px, py) {
+                return if it.enabled { CursorShape::Pointer } else { CursorShape::Default };
+            }
+            return CursorShape::Default;
+        }
+        if self.show_toolbar {
+            let tb = self.toolbar(win_w, win_h);
+            if let Some(it) = tb.hit(px, py) {
+                return if it.enabled { CursorShape::Pointer } else { CursorShape::Default };
+            }
+            if tb.in_bar(px, py) {
+                return CursorShape::Default;
+            }
+        }
+        match self.canvas.tool {
+            Tool::Select => {
+                let base_pt = self.screen_to_base(px, py);
+                if self.dragging_ann.is_some()
+                    || self.canvas.hit_test(base_pt, &self.theme.font_family).is_some()
+                {
+                    CursorShape::Move
+                } else {
+                    CursorShape::Default
                 }
             }
-            UiAction::CycleWidth => {
-                let idx = WIDTH_STEPS
-                    .iter()
-                    .position(|&w| (w - self.canvas.stroke_width).abs() < 0.5)
-                    .map_or(1, |i| (i + 1) % WIDTH_STEPS.len());
-                self.canvas.stroke_width = WIDTH_STEPS[idx];
-                self.canvas.font_size = match idx {
-                    0 => 18.0,
-                    1 => 24.0,
-                    2 => 32.0,
-                    _ => 42.0,
-                };
-                self.show_toast(format!("粗细 {}px / 字号 {}px", self.canvas.stroke_width as u32, self.canvas.font_size as u32));
+            Tool::Text => CursorShape::Text,
+            _ => CursorShape::Crosshair,
+        }
+    }
+
+    fn handle_toolbar_action(&mut self, action: UiAction, win: &mut WaylandWindow) {
+        match action {
+            UiAction::Tool(t) => self.set_tool(t, win),
+            UiAction::Color(idx) => {
+                if let Some(&c) = PRESET_COLORS.get(idx) {
+                    self.canvas.color = c;
+                    if let Some(te) = self.text_edit.as_mut() {
+                        te.color = c;
+                    }
+                    self.dirty = true;
+                }
             }
+            UiAction::SizeDown => self.adjust_size(-1.0),
+            UiAction::SizeBadge => self.cycle_size(),
+            UiAction::SizeUp => self.adjust_size(1.0),
             UiAction::ToggleFill => {
                 self.canvas.filled = !self.canvas.filled;
-                if let Some(Annotation::Text { with_bg, .. }) = &mut self.canvas.active {
-                    *with_bg = self.canvas.filled;
+                if let Some(te) = self.text_edit.as_mut() {
+                    te.with_bg = self.canvas.filled;
                 }
-                self.show_toast(if self.canvas.filled { "填充 / 文字底框：开" } else { "填充 / 文字底框：关" });
+                self.show_toast(if self.canvas.filled { "填充 / 底框：开" } else { "填充 / 底框：关" });
+                self.dirty = true;
             }
             UiAction::Undo => {
                 if self.canvas.undo() {
-                    self.fit_view();
+                    self.invalidate_cache();
                 }
             }
             UiAction::Redo => {
                 if self.canvas.redo() {
-                    self.fit_view();
+                    self.invalidate_cache();
                 }
             }
-            UiAction::Copy => self.do_copy(event_loop),
-            UiAction::Save => self.do_save(event_loop),
-        }
-        self.request_redraw();
-    }
-
-    fn adjust_size(&mut self, delta: f32) {
-        if self.canvas.tool == Tool::Text || self.typing_text {
-            self.canvas.font_size = (self.canvas.font_size + delta * 4.0).clamp(12.0, 96.0);
-            if let Some(Annotation::Text { size, .. }) = &mut self.canvas.active {
-                *size = self.canvas.font_size;
-            }
-            self.show_toast(format!("字号 {}px", self.canvas.font_size as u32));
-        } else {
-            self.canvas.stroke_width = (self.canvas.stroke_width + delta * 2.0).clamp(1.0, 32.0);
-            self.show_toast(format!("线宽 {}px", self.canvas.stroke_width as u32));
         }
     }
 
-    fn request_redraw(&self) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
-    }
-
-    fn redraw(&mut self) {
-        // Periodic live GTK theme sync (cheap stat check every 1.5s)
-        if self.last_theme_check.elapsed() > Duration::from_millis(1500) {
-            self.last_theme_check = Instant::now();
-            self.theme.reload_if_changed();
-        }
-        if let Some((_, until)) = &self.toast
-            && Instant::now() >= *until
-        {
-            self.toast = None;
-        }
-
-        let Some(window) = self.window.clone() else { return };
-        let size = window.inner_size();
-        let (ww, wh) = (size.width, size.height);
-        if ww == 0 || wh == 0 {
-            return;
-        }
-
-        // Ensure cached document pixmap is up to date
-        let ver = self.canvas.dirty_version;
-        let rebuild = self.cached_doc.as_ref().is_none_or(|(v, _)| *v != ver);
-        if rebuild {
-            let pix = self.canvas.render_cropped(&self.font, false);
-            self.cached_doc = Some((ver, pix));
-        }
-
-        // Ensure reusable frame pixmap matches window size
-        let need_new_frame = self
-            .frame_pix
-            .as_ref()
-            .is_none_or(|p| p.width() != ww || p.height() != wh);
-        if need_new_frame {
-            self.frame_pix = Pixmap::new(ww, wh);
-        }
-        let Some(frame) = self.frame_pix.as_mut() else { return };
-
-        // Clear backdrop
-        frame.fill(self.theme.bg.to_skia());
-
-        let (cw, ch) = self.canvas.img_size();
-        let draw_w = cw as f32 * self.zoom;
-        let draw_h = ch as f32 * self.zoom;
-
-        // Subtle drop shadow behind canvas
-        fill_rounded_rect(
-            &mut frame.as_mut(),
-            self.pan_x - 1.0,
-            self.pan_y + 4.0,
-            draw_w + 2.0,
-            draw_h + 2.0,
-            4.0,
-            Rgba(0, 0, 0, if self.theme.dark { 95 } else { 42 }),
-        );
-
-        // Blit cached document (or document + live active annotation)
-        let active_override = if self.canvas.active.is_some() {
-            let mut live_doc = self.cached_doc.as_ref().unwrap().1.clone();
-            let ox = -(self.canvas.crop.x as f32);
-            let oy = -(self.canvas.crop.y as f32);
-            if let Some(mut ann) = self.canvas.active.clone() {
-                if let Annotation::Text { text, .. } = &mut ann {
-                    if !self.ime_preedit.is_empty() {
-                        text.push_str(&self.ime_preedit);
-                    }
-                    text.push('|');
+    fn handle_menu_action(&mut self, action: MenuAction, win: &mut WaylandWindow) {
+        let (ww, wh) = (win.width() as f64, win.height() as f64);
+        match action {
+            MenuAction::Copy => self.do_copy(win),
+            MenuAction::Save => self.trigger_save(false, win),
+            MenuAction::SaveAs => self.trigger_save(true, win),
+            MenuAction::Undo => {
+                if self.canvas.undo() {
+                    self.invalidate_cache();
                 }
-                canvas::draw_annotation(&mut live_doc.as_mut(), &ann, ox, oy, &self.font);
             }
-            Some(live_doc)
-        } else {
-            None
-        };
-
-        let doc_ref = active_override
-            .as_ref()
-            .unwrap_or_else(|| &self.cached_doc.as_ref().unwrap().1);
-        let quality = if self.zoom >= 1.5 {
-            FilterQuality::Nearest
-        } else {
-            FilterQuality::Bilinear
-        };
-        let mut paint = PixmapPaint::default();
-        paint.quality = quality;
-        let xform = Transform::from_scale(self.zoom, self.zoom).post_translate(self.pan_x, self.pan_y);
-        frame.draw_pixmap(0, 0, doc_ref.as_ref(), &paint, xform, None);
-
-        // Draw selection bounding box if an annotation is selected
-        if let Some(idx) = self.canvas.selected
-            && let Some(ann) = self.canvas.annotations.get(idx)
-        {
-            let (x0, y0, x1, y1) = ann.bounds(&self.font);
-            let sx0 = (x0 - self.canvas.crop.x as f32) * self.zoom + self.pan_x;
-            let sy0 = (y0 - self.canvas.crop.y as f32) * self.zoom + self.pan_y;
-            let sx1 = (x1 - self.canvas.crop.x as f32) * self.zoom + self.pan_x;
-            let sy1 = (y1 - self.canvas.crop.y as f32) * self.zoom + self.pan_y;
-            stroke_rounded_rect(
-                &mut frame.as_mut(),
-                sx0,
-                sy0,
-                (sx1 - sx0).max(4.0),
-                (sy1 - sy0).max(4.0),
-                4.0,
-                1.8,
-                self.theme.accent,
-            );
-        }
-
-        // Draw pending crop overlay
-        if let Some((a, b)) = self.canvas.pending_crop {
-            let rx0 = a.x.min(b.x).clamp(0.0, cw as f32) * self.zoom + self.pan_x;
-            let ry0 = a.y.min(b.y).clamp(0.0, ch as f32) * self.zoom + self.pan_y;
-            let rx1 = a.x.max(b.x).clamp(0.0, cw as f32) * self.zoom + self.pan_x;
-            let ry1 = a.y.max(b.y).clamp(0.0, ch as f32) * self.zoom + self.pan_y;
-
-            // Dim outside crop area
-            let mut dim = Paint::default();
-            dim.set_color(Rgba(0, 0, 0, 130).to_skia());
-            let mut pb = PathBuilder::new();
-            if let Some(outer) = Rect::from_xywh(self.pan_x, self.pan_y, draw_w, draw_h) {
-                pb.push_rect(outer);
-            }
-            if let Some(inner) = Rect::from_xywh(rx0, ry0, (rx1 - rx0).max(1.0), (ry1 - ry0).max(1.0)) {
-                pb.push_rect(inner);
-            }
-            if let Some(path) = pb.finish() {
-                frame.fill_path(&path, &dim, FillRule::EvenOdd, Transform::identity(), None);
-            }
-            stroke_rounded_rect(
-                &mut frame.as_mut(),
-                rx0,
-                ry0,
-                (rx1 - rx0).max(1.0),
-                (ry1 - ry0).max(1.0),
-                0.0,
-                2.0,
-                self.theme.accent,
-            );
-            let rw = (a.x - b.x).abs().round() as u32;
-            let rh = (a.y - b.y).abs().round() as u32;
-            let dim_label = format!("{rw} × {rh}  (Enter 确认 / Esc 取消)");
-            draw_toast(&mut frame.as_mut(), &dim_label, &self.theme, &self.font);
-        } else if let Some((msg, _)) = &self.toast {
-            draw_toast(&mut frame.as_mut(), msg, &self.theme, &self.font);
-        }
-
-        // Draw floating bottom pill toolbar
-        if self.show_toolbar {
-            let layout = ToolbarLayout::build(
-                ww as f32,
-                wh as f32,
-                self.canvas.can_undo(),
-                self.canvas.can_redo(),
-            );
-            draw_toolbar(
-                &mut frame.as_mut(),
-                &layout,
-                &self.canvas,
-                &self.theme,
-                &self.font,
-                self.cursor_pos,
-            );
-        }
-
-        // Blit tiny-skia premultiplied RGBA -> softbuffer 0x00RRGGBB
-        if let Some(surface) = self.surface.as_mut()
-            && let (Some(nw), Some(nh)) = (NonZeroU32::new(ww), NonZeroU32::new(wh))
-        {
-            let _ = surface.resize(nw, nh);
-            if let Ok(mut buf) = surface.buffer_mut() {
-                let src = frame.data();
-                for (dst_px, s) in buf.iter_mut().zip(src.chunks_exact(4)) {
-                    *dst_px = ((s[0] as u32) << 16) | ((s[1] as u32) << 8) | (s[2] as u32);
+            MenuAction::Redo => {
+                if self.canvas.redo() {
+                    self.invalidate_cache();
                 }
-                let _ = buf.present();
             }
-        }
-    }
-}
-
-impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        let (iw, ih) = self.canvas.img_size();
-        let init_w = (iw as f64 + 64.0).clamp(760.0, 1440.0);
-        let init_h = (ih as f64 + 110.0).clamp(520.0, 920.0);
-        let mut attrs = WindowAttributes::default()
-            .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(init_w, init_h))
-            .with_decorations(!self.cfg.no_window_decoration);
-        if self.cfg.fullscreen {
-            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
-        }
-        let win = Rc::new(event_loop.create_window(attrs).expect("create window"));
-        let ctx = Context::new(win.clone()).expect("softbuffer context");
-        let surf = Surface::new(&ctx, win.clone()).expect("softbuffer surface");
-        self.window = Some(win);
-        self.surface = Some(surf);
-        self.fit_view();
-        self.update_cursor();
-        self.request_redraw();
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some((_, until)) = &self.toast {
-            if Instant::now() >= *until {
-                self.toast = None;
-                self.request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(*until));
+            MenuAction::ToggleToolbar => {
+                self.show_toolbar = !self.show_toolbar;
+                self.dirty = true;
             }
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            MenuAction::ResetView => self.reset_view(ww, wh),
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(_) => {
-                if self.fit_on_resize {
-                    self.fit_view();
-                }
-                self.request_redraw();
+    fn handle_event(&mut self, ev: WlEvent, win: &mut WaylandWindow) {
+        let (ww, wh) = (win.width() as f64, win.height() as f64);
+        match ev {
+            WlEvent::Configure { width, height } => {
+                let (w, h) = (width as f64, height as f64);
+                let (iw, ih) = self.canvas.img_size();
+                let reserve = self.bottom_reserve(w, h);
+                self.view.fit(w, h, iw as f64, ih as f64, reserve);
+                self.context_menu = None;
+                self.dirty = true;
             }
-            WindowEvent::ModifiersChanged(m) => {
-                self.mods = m.state();
+            WlEvent::ScaleChanged => {
+                self.dirty = true;
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                let (wx, wy) = (position.x as f32, position.y as f32);
-                self.cursor_pos = Some((wx, wy));
-
-                if let Some((sx, sy, px, py)) = self.panning {
-                    self.pan_x = px + (wx - sx);
-                    self.pan_y = py + (wy - sy);
-                    self.fit_on_resize = false;
-                    self.request_redraw();
+            WlEvent::Close => {
+                self.should_exit = true;
+            }
+            WlEvent::PointerEnter { x, y } => {
+                self.pointer = Some((x, y));
+                self.dirty = true;
+            }
+            WlEvent::PointerLeave => {
+                self.pointer = None;
+                self.dirty = true;
+            }
+            WlEvent::PointerMotion { x, y } => {
+                self.pointer = Some((x, y));
+                if self.panning {
+                    self.view.pan_x += x - self.pan_last.0;
+                    self.view.pan_y += y - self.pan_last.1;
+                    self.pan_last = (x, y);
+                    self.dirty = true;
                     return;
                 }
-
-                if let Some((idx, last, pushed)) = self.dragging_sel {
-                    let cur = self.win_to_base(wx, wy);
-                    let dx = cur.x - last.x;
-                    let dy = cur.y - last.y;
-                    if dx.abs() > 0.1 || dy.abs() > 0.1 {
-                        if !pushed {
-                            self.canvas.push_undo();
-                        }
-                        if let Some(ann) = self.canvas.annotations.get_mut(idx) {
-                            ann.translate(dx, dy);
-                            self.canvas.dirty_version += 1;
-                        }
-                        self.dragging_sel = Some((idx, cur, true));
-                        self.request_redraw();
-                    }
+                if self.context_menu.is_some() {
+                    self.dirty = true;
                     return;
                 }
-
-                if self.drawing {
-                    if self.canvas.tool == Tool::Crop {
-                        if let Some((a, _)) = self.canvas.pending_crop {
-                            self.canvas.pending_crop = Some((a, self.win_to_crop(wx, wy)));
+                if self.left_down {
+                    self.on_left_drag(x, y);
+                } else if self.show_toolbar && self.toolbar(ww, wh).in_bar(x, y) {
+                    self.dirty = true;
+                }
+            }
+            WlEvent::PointerButton { button, pressed } => {
+                let Some((px, py)) = self.pointer else { return };
+                match button {
+                    BTN_LEFT => {
+                        if pressed {
+                            self.on_left_press(px, py, ww, wh, win);
+                        } else {
+                            self.on_left_release(ww, wh);
                         }
-                    } else {
-                        let cur = self.win_to_base(wx, wy);
-                        let shift = self.mods.shift_key();
-                        if let Some(ann) = &mut self.canvas.active {
-                            match ann {
-                                Annotation::Brush { points, .. } | Annotation::Highlighter { points, .. } => {
-                                    if points.last().is_none_or(|p| (p.x - cur.x).hypot(p.y - cur.y) >= 1.5) {
-                                        points.push(cur);
-                                    }
-                                }
-                                Annotation::Arrow { start, end, .. } | Annotation::Line { start, end, .. } => {
-                                    *end = if shift { snap_angle(*start, cur) } else { cur };
-                                }
-                                Annotation::Rect { start, end, .. } | Annotation::Ellipse { start, end, .. } => {
-                                    *end = if shift { snap_square(*start, cur) } else { cur };
-                                }
-                                Annotation::Mosaic { end, .. } | Annotation::Blur { end, .. } => {
-                                    *end = cur;
-                                }
-                                _ => {}
+                    }
+                    BTN_RIGHT => {
+                        if pressed {
+                            if self.canvas.pending_crop.is_some() {
+                                self.canvas.pending_crop = None;
+                                self.dirty = true;
+                            } else {
+                                self.commit_text_edit(win);
+                                self.context_menu = Some(ContextMenu::open(
+                                    px,
+                                    py,
+                                    ww,
+                                    wh,
+                                    self.canvas.can_undo(),
+                                    self.canvas.can_redo(),
+                                    self.show_toolbar,
+                                ));
+                                self.dirty = true;
                             }
                         }
                     }
-                    self.request_redraw();
-                    return;
-                }
-
-                // Redraw when hovering toolbar for crisp hover highlight & tooltip
-                if self.show_toolbar {
-                    let (ww, wh) = self.win_size();
-                    let layout = ToolbarLayout::build(ww, wh, self.canvas.can_undo(), self.canvas.can_redo());
-                    if layout.in_bar(wx, wy) || wy > layout.bar_y - 40.0 {
-                        self.request_redraw();
+                    BTN_MIDDLE => {
+                        self.panning = pressed;
+                        if pressed {
+                            self.context_menu = None;
+                            self.pan_last = (px, py);
+                        }
+                        self.dirty = true;
                     }
+                    _ => {}
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 32.0,
-                };
+            WlEvent::PointerAxis { dy } => {
                 if dy.abs() < 1e-4 {
                     return;
                 }
-                if self.mods.shift_key() {
-                    self.adjust_size(dy.signum());
+                let step = if dy < 0.0 { 1.0 } else { -1.0 };
+                let Some((px, py)) = self.pointer else { return };
+
+                // Scrolling over the size widget adjusts brush/font size directly!
+                if self.show_toolbar {
+                    let tb = self.toolbar(ww, wh);
+                    if let Some(it) = tb.hit(px, py)
+                        && matches!(it.action, UiAction::SizeDown | UiAction::SizeBadge | UiAction::SizeUp)
+                    {
+                        self.adjust_size(step);
+                        return;
+                    }
+                }
+                if self.shift_down {
+                    self.adjust_size(step);
                 } else {
-                    let (mx, my) = self.cursor_pos.unwrap_or_else(|| {
-                        let (ww, wh) = self.win_size();
-                        (ww * 0.5, wh * 0.5)
-                    });
-                    let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
-                    let old_z = self.zoom;
-                    self.zoom = (self.zoom * factor).clamp(0.05, 16.0);
-                    let ratio = self.zoom / old_z;
-                    self.pan_x = mx - (mx - self.pan_x) * ratio;
-                    self.pan_y = my - (my - self.pan_y) * ratio;
-                    self.fit_on_resize = false;
-                }
-                self.request_redraw();
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let Some((wx, wy)) = self.cursor_pos else { return };
-                match (button, state) {
-                    (MouseButton::Middle, ElementState::Pressed) => {
-                        self.panning = Some((wx, wy, self.pan_x, self.pan_y));
-                        self.update_cursor();
-                    }
-                    (MouseButton::Middle, ElementState::Released) => {
-                        self.panning = None;
-                        self.update_cursor();
-                    }
-                    (MouseButton::Left, ElementState::Pressed) => {
-                        if self.space_down {
-                            self.panning = Some((wx, wy, self.pan_x, self.pan_y));
-                            self.update_cursor();
-                            return;
-                        }
-                        // Check toolbar click first
-                        if self.show_toolbar {
-                            let (ww, wh) = self.win_size();
-                            let layout = ToolbarLayout::build(ww, wh, self.canvas.can_undo(), self.canvas.can_redo());
-                            if let Some(hit) = layout.hit(wx, wy) {
-                                if hit.enabled {
-                                    self.handle_ui_action(hit.action, event_loop);
-                                }
-                                return;
-                            }
-                            if layout.in_bar(wx, wy) {
-                                return;
-                            }
-                        }
-
-                        let base_pt = self.win_to_base(wx, wy);
-                        match self.canvas.tool {
-                            Tool::Select => {
-                                let hit = self.canvas.hit_test(base_pt, &self.font);
-                                self.canvas.selected = hit;
-                                if let Some(idx) = hit {
-                                    self.dragging_sel = Some((idx, base_pt, false));
-                                }
-                            }
-                            Tool::Crop => {
-                                let cp = self.win_to_crop(wx, wy);
-                                self.canvas.pending_crop = Some((cp, cp));
-                                self.drawing = true;
-                            }
-                            Tool::Brush => {
-                                self.canvas.active = Some(Annotation::Brush {
-                                    points: vec![base_pt],
-                                    color: self.canvas.color,
-                                    width: self.canvas.stroke_width,
-                                });
-                                self.drawing = true;
-                            }
-                            Tool::Highlighter => {
-                                self.canvas.active = Some(Annotation::Highlighter {
-                                    points: vec![base_pt],
-                                    color: self.canvas.color,
-                                    width: self.canvas.stroke_width,
-                                });
-                                self.drawing = true;
-                            }
-                            Tool::Arrow => {
-                                self.canvas.active = Some(Annotation::Arrow {
-                                    start: base_pt,
-                                    end: base_pt,
-                                    color: self.canvas.color,
-                                    width: self.canvas.stroke_width,
-                                });
-                                self.drawing = true;
-                            }
-                            Tool::Rect => {
-                                self.canvas.active = Some(Annotation::Rect {
-                                    start: base_pt,
-                                    end: base_pt,
-                                    color: self.canvas.color,
-                                    width: self.canvas.stroke_width,
-                                    filled: self.canvas.filled,
-                                });
-                                self.drawing = true;
-                            }
-                            Tool::Ellipse => {
-                                self.canvas.active = Some(Annotation::Ellipse {
-                                    start: base_pt,
-                                    end: base_pt,
-                                    color: self.canvas.color,
-                                    width: self.canvas.stroke_width,
-                                    filled: self.canvas.filled,
-                                });
-                                self.drawing = true;
-                            }
-                            Tool::Line => {
-                                self.canvas.active = Some(Annotation::Line {
-                                    start: base_pt,
-                                    end: base_pt,
-                                    color: self.canvas.color,
-                                    width: self.canvas.stroke_width,
-                                });
-                                self.drawing = true;
-                            }
-                            Tool::Mosaic => {
-                                self.canvas.active = Some(Annotation::Mosaic {
-                                    start: base_pt,
-                                    end: base_pt,
-                                    block: (self.canvas.stroke_width as u32 * 3).clamp(8, 36),
-                                });
-                                self.drawing = true;
-                            }
-                            Tool::Blur => {
-                                self.canvas.active = Some(Annotation::Blur {
-                                    start: base_pt,
-                                    end: base_pt,
-                                    radius: (self.canvas.stroke_width as u32 * 2).clamp(4, 24),
-                                });
-                                self.drawing = true;
-                            }
-                            Tool::Marker => {
-                                let num = self.canvas.next_marker;
-                                self.canvas.push_undo();
-                                self.canvas.next_marker += 1;
-                                self.canvas.annotations.push(Annotation::Marker {
-                                    pos: base_pt,
-                                    number: num,
-                                    color: self.canvas.color,
-                                    radius: (self.canvas.stroke_width * 2.5 + 8.0).clamp(12.0, 26.0),
-                                });
-                                self.canvas.dirty_version += 1;
-                            }
-                            Tool::Text => {
-                                self.start_text_at(base_pt);
-                            }
-                        }
-                        self.request_redraw();
-                    }
-                    (MouseButton::Left, ElementState::Released) => {
-                        if self.panning.is_some() {
-                            self.panning = None;
-                            self.update_cursor();
-                        }
-                        if self.dragging_sel.is_some() {
-                            self.dragging_sel = None;
-                        }
-                        if self.drawing {
-                            self.drawing = false;
-                            if self.canvas.tool != Tool::Crop {
-                                self.canvas.commit_active();
-                            }
-                            self.request_redraw();
-                        }
-                    }
-                    _ => {}
+                    let factor = if dy < 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    self.view.zoom_at(px, py, factor);
+                    self.dirty = true;
                 }
             }
-            WindowEvent::Ime(ime) => {
-                if !self.typing_text {
+            WlEvent::Key {
+                sym,
+                utf8,
+                pressed,
+                ctrl,
+                shift,
+                alt,
+            } => {
+                self.shift_down = shift;
+                if sym == XK_SPACE {
+                    self.space_down = pressed;
+                    if !pressed {
+                        self.panning = false;
+                    }
+                }
+                if !pressed {
                     return;
                 }
-                match ime {
-                    Ime::Preedit(s, _) => {
-                        self.ime_preedit = s;
-                        self.request_redraw();
-                    }
-                    Ime::Commit(s) => {
-                        self.ime_preedit.clear();
-                        if let Some(Annotation::Text { text, .. }) = &mut self.canvas.active {
-                            text.push_str(&s);
-                        }
-                        self.request_redraw();
-                    }
-                    _ => {}
+                self.on_key_press(sym, &utf8, ctrl, shift, alt, win);
+            }
+            WlEvent::ImePreedit(pre) => {
+                if let Some(te) = self.text_edit.as_mut() {
+                    te.preedit = pre;
+                    self.dirty = true;
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Released {
-                    if event.logical_key == Key::Named(NamedKey::Space) {
-                        self.space_down = false;
-                        self.update_cursor();
+            WlEvent::ImeCommit(text) => {
+                if let Some(te) = self.text_edit.as_mut() {
+                    te.preedit.clear();
+                    te.text.push_str(&text);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn on_left_press(&mut self, px: f64, py: f64, ww: f64, wh: f64, win: &mut WaylandWindow) {
+        if let Some(menu) = self.context_menu.take() {
+            self.dirty = true;
+            if let Some(it) = menu.hit(px, py) {
+                if it.enabled {
+                    self.handle_menu_action(it.action, win);
+                }
+            }
+            return;
+        }
+
+        if self.space_down {
+            self.panning = true;
+            self.pan_last = (px, py);
+            self.dirty = true;
+            return;
+        }
+
+        if self.show_toolbar {
+            let tb = self.toolbar(ww, wh);
+            if let Some(it) = tb.hit(px, py) {
+                if it.enabled {
+                    self.handle_toolbar_action(it.action, win);
+                }
+                return;
+            }
+            if tb.in_bar(px, py) {
+                return;
+            }
+        }
+
+        let base_pt = self.screen_to_base(px, py);
+        let img_pt = self.view.screen_to_img(px, py);
+
+        if self.canvas.tool == Tool::Text {
+            self.commit_text_edit(win);
+            self.text_edit = Some(TextEdit {
+                pos: base_pt,
+                text: String::new(),
+                preedit: String::new(),
+                color: self.canvas.color,
+                size: self.canvas.font_size,
+                with_bg: self.canvas.filled,
+            });
+            self.update_ime_rect(win);
+            self.dirty = true;
+            return;
+        }
+
+        self.commit_text_edit(win);
+        self.left_down = true;
+        self.drag_start_base = Some(base_pt);
+
+        match self.canvas.tool {
+            Tool::Select => {
+                if let Some(idx) = self.canvas.hit_test(base_pt, &self.theme.font_family) {
+                    self.canvas.selected = Some(idx);
+                    self.canvas.push_undo();
+                    self.dragging_ann = Some((idx, base_pt));
+                } else {
+                    self.canvas.selected = None;
+                    self.dragging_ann = None;
+                }
+                self.dirty = true;
+            }
+            Tool::Crop => {
+                self.canvas.pending_crop = Some((img_pt, img_pt));
+                self.dirty = true;
+            }
+            Tool::Brush => {
+                self.canvas.active = Some(Annotation::Brush {
+                    points: vec![base_pt],
+                    color: self.canvas.color,
+                    width: self.canvas.stroke_width,
+                });
+                self.dirty = true;
+            }
+            Tool::Highlighter => {
+                self.canvas.active = Some(Annotation::Highlighter {
+                    points: vec![base_pt],
+                    color: self.canvas.color,
+                    width: (self.canvas.stroke_width * 3.5).max(14.0),
+                });
+                self.dirty = true;
+            }
+            Tool::Arrow => {
+                self.canvas.active = Some(Annotation::Arrow {
+                    start: base_pt,
+                    end: base_pt,
+                    color: self.canvas.color,
+                    width: self.canvas.stroke_width,
+                });
+                self.dirty = true;
+            }
+            Tool::Rect => {
+                self.canvas.active = Some(Annotation::Rect {
+                    start: base_pt,
+                    end: base_pt,
+                    color: self.canvas.color,
+                    width: self.canvas.stroke_width,
+                    filled: self.canvas.filled,
+                });
+                self.dirty = true;
+            }
+            Tool::Ellipse => {
+                self.canvas.active = Some(Annotation::Ellipse {
+                    start: base_pt,
+                    end: base_pt,
+                    color: self.canvas.color,
+                    width: self.canvas.stroke_width,
+                    filled: self.canvas.filled,
+                });
+                self.dirty = true;
+            }
+            Tool::Line => {
+                self.canvas.active = Some(Annotation::Line {
+                    start: base_pt,
+                    end: base_pt,
+                    color: self.canvas.color,
+                    width: self.canvas.stroke_width,
+                });
+                self.dirty = true;
+            }
+            Tool::Mosaic => {
+                let block = (self.canvas.stroke_width * 2.5).round().clamp(6.0, 40.0) as u32;
+                self.canvas.active = Some(Annotation::Mosaic {
+                    start: base_pt,
+                    end: base_pt,
+                    block,
+                });
+                self.dirty = true;
+            }
+            Tool::Blur => {
+                let radius = (self.canvas.stroke_width * 2.0).round().clamp(4.0, 28.0) as u32;
+                self.canvas.active = Some(Annotation::Blur {
+                    start: base_pt,
+                    end: base_pt,
+                    radius,
+                });
+                self.dirty = true;
+            }
+            Tool::Marker => {
+                self.canvas.push_undo();
+                let num = self.canvas.next_marker;
+                self.canvas.next_marker += 1;
+                self.canvas.annotations.push(Annotation::Marker {
+                    pos: base_pt,
+                    number: num,
+                    color: self.canvas.color,
+                    radius: (self.canvas.stroke_width * 2.2).clamp(11.0, 28.0),
+                });
+                self.left_down = false;
+                self.invalidate_cache();
+            }
+            Tool::Text => unreachable!(),
+        }
+    }
+
+    fn on_left_drag(&mut self, px: f64, py: f64) {
+        let base_pt = self.screen_to_base(px, py);
+        let img_pt = self.view.screen_to_img(px, py);
+
+        if let Some((idx, prev)) = self.dragging_ann {
+            if let Some(ann) = self.canvas.annotations.get_mut(idx) {
+                ann.translate(base_pt.x - prev.x, base_pt.y - prev.y);
+                self.dragging_ann = Some((idx, base_pt));
+                self.invalidate_cache();
+            }
+            return;
+        }
+
+        if let Some((a, _)) = self.canvas.pending_crop {
+            self.canvas.pending_crop = Some((a, img_pt));
+            self.dirty = true;
+            return;
+        }
+
+        if let Some(ann) = self.canvas.active.as_mut() {
+            match ann {
+                Annotation::Brush { points, .. } | Annotation::Highlighter { points, .. } => {
+                    if let Some(&last) = points.last()
+                        && (last.x - base_pt.x).hypot(last.y - base_pt.y) >= 1.5
+                    {
+                        points.push(base_pt);
+                        self.dirty = true;
+                    }
+                }
+                Annotation::Arrow { start, end, .. } | Annotation::Line { start, end, .. } => {
+                    *end = if self.shift_down { snap_angle(*start, base_pt) } else { base_pt };
+                    self.dirty = true;
+                }
+                Annotation::Rect { start, end, .. }
+                | Annotation::Ellipse { start, end, .. }
+                | Annotation::Mosaic { start, end, .. }
+                | Annotation::Blur { start, end, .. } => {
+                    *end = if self.shift_down { snap_square(*start, base_pt) } else { base_pt };
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn on_left_release(&mut self, ww: f64, wh: f64) {
+        if self.panning {
+            self.panning = false;
+            self.dirty = true;
+        }
+        if !self.left_down {
+            return;
+        }
+        self.left_down = false;
+        self.drag_start_base = None;
+        self.dragging_ann = None;
+
+        if self.canvas.active.is_some() {
+            self.canvas.commit_active();
+            self.invalidate_cache();
+        }
+        if self.canvas.pending_crop.is_some() {
+            if self.canvas.commit_crop() {
+                self.invalidate_cache();
+                self.reset_view(ww, wh);
+                self.show_toast(format!("已裁剪为 {}×{}", self.canvas.crop.w, self.canvas.crop.h));
+            } else {
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn on_key_press(
+        &mut self,
+        sym: u32,
+        utf8: &str,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        win: &mut WaylandWindow,
+    ) {
+        let (ww, wh) = (win.width() as f64, win.height() as f64);
+
+        // Close context menu on Escape
+        if self.context_menu.is_some() && sym == XK_ESCAPE {
+            self.context_menu = None;
+            self.dirty = true;
+            return;
+        }
+
+        // Text editing mode takes priority for non-Ctrl typing
+        if self.text_edit.is_some() && !ctrl && !alt {
+            match sym {
+                XK_ESCAPE => {
+                    self.text_edit = None;
+                    win.set_ime(false, None);
+                    self.dirty = true;
+                    return;
+                }
+                XK_RETURN | XK_KP_ENTER => {
+                    if shift {
+                        if let Some(te) = self.text_edit.as_mut() {
+                            te.text.push('\n');
+                            self.dirty = true;
+                        }
+                    } else {
+                        self.commit_text_edit(win);
                     }
                     return;
                 }
-
-                let ctrl = self.mods.control_key();
-                let shift = self.mods.shift_key();
-
-                // Active text annotation typing mode
-                if self.typing_text {
-                    match &event.logical_key {
-                        Key::Named(NamedKey::Escape) => {
-                            self.finish_text(false);
-                        }
-                        Key::Named(NamedKey::Enter) if !shift => {
-                            self.finish_text(true);
-                        }
-                        Key::Named(NamedKey::Enter) if shift => {
-                            if let Some(Annotation::Text { text, .. }) = &mut self.canvas.active {
-                                text.push('\n');
-                            }
-                        }
-                        Key::Named(NamedKey::Backspace) => {
-                            if let Some(Annotation::Text { text, .. }) = &mut self.canvas.active {
-                                text.pop();
-                            }
-                        }
-                        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => {
-                            self.do_copy(event_loop);
-                        }
-                        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("s") => {
-                            self.do_save(event_loop);
-                        }
-                        _ => {
-                            if !ctrl && !self.mods.alt_key() && self.ime_preedit.is_empty()
-                                && let Some(s) = &event.text
-                                && !s.chars().all(|c| c.is_control())
-                                && let Some(Annotation::Text { text, .. }) = &mut self.canvas.active
-                            {
-                                text.push_str(s);
-                            }
-                        }
+                XK_BACKSPACE => {
+                    if let Some(te) = self.text_edit.as_mut() {
+                        te.text.pop();
+                        self.dirty = true;
                     }
-                    self.request_redraw();
                     return;
                 }
-
-                // Normal canvas shortcuts
-                match &event.logical_key {
-                    Key::Named(NamedKey::Space) => {
-                        self.space_down = true;
-                        self.update_cursor();
+                _ => {
+                    if !utf8.is_empty() && !utf8.chars().all(|c| c.is_control()) {
+                        if let Some(te) = self.text_edit.as_mut() {
+                            te.text.push_str(utf8);
+                            self.dirty = true;
+                        }
+                        return;
                     }
-                    Key::Named(NamedKey::Tab) => {
-                        self.show_toolbar = !self.show_toolbar;
-                        self.request_redraw();
-                    }
-                    Key::Named(NamedKey::Enter) if self.canvas.pending_crop.is_some() => {
-                        if self.canvas.commit_crop() {
-                            self.fit_view();
-                            self.show_toast("已裁剪");
-                            self.request_redraw();
-                        }
-                    }
-                    Key::Named(NamedKey::Escape) => {
-                        if self.canvas.pending_crop.is_some() {
-                            self.canvas.pending_crop = None;
-                            self.request_redraw();
-                        } else if self.canvas.selected.is_some() {
-                            self.canvas.selected = None;
-                            self.request_redraw();
-                        } else {
-                            event_loop.exit();
-                        }
-                    }
-                    Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
-                        if self.canvas.delete_selected() {
-                            self.request_redraw();
-                        }
-                    }
-                    Key::Character(c) if ctrl => match c.to_ascii_lowercase().as_str() {
-                        "c" => self.do_copy(event_loop),
-                        "s" => self.do_save(event_loop),
-                        "z" if shift => {
-                            if self.canvas.redo() {
-                                self.fit_view();
-                                self.request_redraw();
-                            }
-                        }
-                        "z" => {
-                            if self.canvas.undo() {
-                                self.fit_view();
-                                self.request_redraw();
-                            }
-                        }
-                        "y" => {
-                            if self.canvas.redo() {
-                                self.fit_view();
-                                self.request_redraw();
-                            }
-                        }
-                        "0" => {
-                            self.fit_on_resize = true;
-                            self.fit_view();
-                            self.request_redraw();
-                        }
-                        "1" => {
-                            let (ww, wh) = self.win_size();
-                            let (iw, ih) = self.canvas.img_size();
-                            self.zoom = 1.0;
-                            self.pan_x = (ww - iw as f32) * 0.5;
-                            self.pan_y = (wh - ih as f32) * 0.5;
-                            self.fit_on_resize = false;
-                            self.request_redraw();
-                        }
-                        "q" => event_loop.exit(),
-                        _ => {}
-                    },
-                    Key::Character(c) if !self.mods.alt_key() => match c.to_ascii_lowercase().as_str() {
-                        "1" => self.set_tool(Tool::Select),
-                        "2" => self.set_tool(Tool::Crop),
-                        "3" => self.set_tool(Tool::Brush),
-                        "4" => self.set_tool(Tool::Highlighter),
-                        "5" => self.set_tool(Tool::Arrow),
-                        "6" => self.set_tool(Tool::Rect),
-                        "7" => self.set_tool(Tool::Ellipse),
-                        "8" => self.set_tool(Tool::Line),
-                        "9" => self.set_tool(Tool::Mosaic),
-                        "b" => self.set_tool(Tool::Blur),
-                        "0" => self.set_tool(Tool::Marker),
-                        "t" => self.set_tool(Tool::Text),
-                        "f" => self.handle_ui_action(UiAction::ToggleFill, event_loop),
-                        "[" => {
-                            self.adjust_size(-1.0);
-                            self.request_redraw();
-                        }
-                        "]" => {
-                            self.adjust_size(1.0);
-                            self.request_redraw();
-                        }
-                        _ => {}
-                    },
-                    _ => {}
                 }
             }
-            WindowEvent::RedrawRequested => self.redraw(),
+        }
+
+        if ctrl {
+            match sym {
+                0x0063 | 0x0043 => self.do_copy(win),                          // Ctrl+C
+                0x0073 | 0x0053 => self.trigger_save(shift, win),              // Ctrl+S / Ctrl+Shift+S
+                0x007a | 0x005a => {                                           // Ctrl+Z / Ctrl+Shift+Z
+                    if shift {
+                        if self.canvas.redo() {
+                            self.invalidate_cache();
+                        }
+                    } else if self.canvas.undo() {
+                        self.invalidate_cache();
+                    }
+                }
+                0x0079 | 0x0059 => {                                           // Ctrl+Y
+                    if self.canvas.redo() {
+                        self.invalidate_cache();
+                    }
+                }
+                0x0071 | 0x0051 => self.should_exit = true,                    // Ctrl+Q
+                _ => {}
+            }
+            return;
+        }
+
+        if alt {
+            return;
+        }
+
+        match sym {
+            XK_ESCAPE => {
+                if self.canvas.pending_crop.is_some() {
+                    self.canvas.pending_crop = None;
+                    self.dirty = true;
+                } else if self.canvas.selected.is_some() {
+                    self.canvas.selected = None;
+                    self.dirty = true;
+                } else {
+                    self.should_exit = true;
+                }
+            }
+            XK_TAB => {
+                self.show_toolbar = !self.show_toolbar;
+                self.dirty = true;
+            }
+            XK_DELETE | XK_BACKSPACE => {
+                if self.canvas.delete_selected() {
+                    self.invalidate_cache();
+                }
+            }
+            0x005b => self.adjust_size(-1.0), // '['
+            0x005d => self.adjust_size(1.0),  // ']'
+            0x002d => {                       // '-'
+                self.view.zoom_at(ww * 0.5, wh * 0.5, 1.0 / 1.15);
+                self.dirty = true;
+            }
+            0x003d | 0x002b => {              // '=' / '+'
+                self.view.zoom_at(ww * 0.5, wh * 0.5, 1.15);
+                self.dirty = true;
+            }
+            0x0030 => self.reset_view(ww, wh), // '0'
+            // Tool shortcuts (1-9, 0/b/h/a/r/e/l/m/u/n/t/c/v/f)
+            0x0031 | 0x0076 => self.set_tool(Tool::Select, win),      // 1 / v
+            0x0032 | 0x0063 => self.set_tool(Tool::Crop, win),        // 2 / c
+            0x0033 | 0x0062 => self.set_tool(Tool::Brush, win),       // 3 / b
+            0x0034 | 0x0068 => self.set_tool(Tool::Highlighter, win), // 4 / h
+            0x0035 | 0x0061 => self.set_tool(Tool::Arrow, win),       // 5 / a
+            0x0036 | 0x0072 => self.set_tool(Tool::Rect, win),        // 6 / r
+            0x0037 | 0x0065 => self.set_tool(Tool::Ellipse, win),     // 7 / e
+            0x0038 | 0x006c => self.set_tool(Tool::Line, win),        // 8 / l
+            0x0039 | 0x006d => self.set_tool(Tool::Mosaic, win),      // 9 / m
+            0x0075 => self.set_tool(Tool::Blur, win),                 // u
+            0x006e => self.set_tool(Tool::Marker, win),               // n
+            0x0074 => self.set_tool(Tool::Text, win),                 // t
+            0x0066 => {                                               // f
+                self.canvas.filled = !self.canvas.filled;
+                self.show_toast(if self.canvas.filled { "填充 / 底框：开" } else { "填充 / 底框：关" });
+                self.dirty = true;
+            }
             _ => {}
+        }
+    }
+
+    fn render(&mut self, cr: &Context, win_w: f64, win_h: f64) {
+        self.ensure_fit(win_w, win_h);
+
+        // Backdrop
+        cr.set_color(self.theme.bg);
+        cr.paint();
+
+        // Build/reuse cached cropped surface
+        if self.cached_cropped.is_none() {
+            self.cached_cropped = Some(self.canvas.render_cropped(&self.theme.font_family));
+        }
+
+        let (iw, ih) = self.canvas.img_size();
+        let draw_w = iw as f64 * self.view.zoom;
+        let draw_h = ih as f64 * self.view.zoom;
+
+        // Subtle canvas shadow
+        cr.fill_rounded_rect(
+            self.view.pan_x - 2.0,
+            self.view.pan_y + 4.0,
+            draw_w + 4.0,
+            draw_h + 2.0,
+            4.0,
+            Rgba(0, 0, 0, if self.theme.dark { 95 } else { 32 }),
+        );
+
+        // Blit image + active annotation
+        if let Some(active) = self.canvas.active.as_ref() {
+            let mut tmp = self.cached_cropped.as_ref().unwrap().clone_surface();
+            let ox = -(self.canvas.crop.x as f64);
+            let oy = -(self.canvas.crop.y as f64);
+            draw_annotation(&mut tmp, active, ox, oy, &self.theme.font_family);
+            cr.blit_surface(&tmp, self.view.pan_x, self.view.pan_y, self.view.zoom, self.view.zoom >= 3.0);
+        } else {
+            let surf = self.cached_cropped.as_ref().unwrap();
+            cr.blit_surface(surf, self.view.pan_x, self.view.pan_y, self.view.zoom, self.view.zoom >= 3.0);
+        }
+
+        // Thin canvas border
+        cr.stroke_rounded_rect(
+            self.view.pan_x - 0.5,
+            self.view.pan_y - 0.5,
+            draw_w + 1.0,
+            draw_h + 1.0,
+            1.0,
+            1.0,
+            self.theme.border,
+        );
+
+        // Selection box
+        if let Some(idx) = self.canvas.selected
+            && let Some(ann) = self.canvas.annotations.get(idx)
+        {
+            let (x0, y0, x1, y1) = ann.bounds(&self.theme.font_family);
+            let ox = self.canvas.crop.x as f64;
+            let oy = self.canvas.crop.y as f64;
+            let (sx0, sy0) = self.view.img_to_screen(Pt::new(x0 - ox, y0 - oy));
+            let (sx1, sy1) = self.view.img_to_screen(Pt::new(x1 - ox, y1 - oy));
+            cr.stroke_rounded_rect(
+                sx0 - 4.0,
+                sy0 - 4.0,
+                (sx1 - sx0).max(8.0) + 8.0,
+                (sy1 - sy0).max(8.0) + 8.0,
+                4.0,
+                1.6,
+                self.theme.accent,
+            );
+        }
+
+        // Live text editor preview + caret
+        if let Some(te) = self.text_edit.as_ref() {
+            let ox = self.canvas.crop.x as f64;
+            let oy = self.canvas.crop.y as f64;
+            let (sx, sy) = self.view.img_to_screen(Pt::new(te.pos.x - ox, te.pos.y - oy));
+            let px_size = (te.size * self.view.zoom).max(10.0);
+            let display = if te.preedit.is_empty() {
+                te.text.clone()
+            } else {
+                format!("{}{}", te.text, te.preedit)
+            };
+            let (tw, th) = if display.is_empty() {
+                (0.0, px_size * 1.25)
+            } else {
+                cr.measure_text(&display, &self.theme.font_family, px_size)
+            };
+            let box_w = tw.max(24.0) + 12.0;
+            let box_h = th.max(px_size * 1.25) + 8.0;
+
+            if te.with_bg {
+                cr.fill_rounded_rect(sx - 6.0, sy - 4.0, box_w, box_h, 6.0, Rgba(18, 20, 26, 210));
+            }
+            cr.stroke_rounded_rect(sx - 6.0, sy - 4.0, box_w, box_h, 6.0, 1.3, self.theme.accent);
+            if !display.is_empty() {
+                cr.draw_text(&display, sx, sy, &self.theme.font_family, px_size, te.color);
+            }
+            // Caret line
+            let caret_x = sx + tw + 1.0;
+            cr.set_color(self.theme.accent);
+            cr.set_line_width(1.8);
+            cr.move_to(caret_x, sy + 1.0);
+            cr.line_to(caret_x, sy + th.max(px_size * 1.15));
+            cr.stroke();
+        }
+
+        // Pending crop overlay
+        if let Some((a, b)) = self.canvas.pending_crop {
+            let (sx0, sy0) = self.view.img_to_screen(Pt::new(a.x.min(b.x), a.y.min(b.y)));
+            let (sx1, sy1) = self.view.img_to_screen(Pt::new(a.x.max(b.x), a.y.max(b.y)));
+            let rw = (sx1 - sx0).max(1.0);
+            let rh = (sy1 - sy0).max(1.0);
+            cr.save();
+            cr.set_even_odd();
+            cr.new_path();
+            cr.rectangle(self.view.pan_x, self.view.pan_y, draw_w, draw_h);
+            cr.rectangle(sx0, sy0, rw, rh);
+            cr.set_color(Rgba(0, 0, 0, 130));
+            cr.fill();
+            cr.restore();
+
+            cr.stroke_rounded_rect(sx0, sy0, rw, rh, 1.0, 1.6, self.theme.accent);
+            let cw = (a.x - b.x).abs().round() as u32;
+            let ch = (a.y - b.y).abs().round() as u32;
+            let badge = format!("{cw} × {ch}");
+            let (bw, bh) = cr.measure_text(&badge, &self.theme.font_family, 11.5);
+            let bx = sx0.clamp(8.0, (win_w - bw - 20.0).max(8.0));
+            let by = (sy0 - bh - 12.0).max(8.0);
+            cr.fill_rounded_rect(bx, by, bw + 14.0, bh + 6.0, 6.0, self.theme.surface);
+            cr.draw_text(&badge, bx + 7.0, by + 3.0, &self.theme.font_family, 11.5, self.theme.text);
+        }
+
+        // Bottom floating responsive toolbar
+        if self.show_toolbar {
+            let layout = self.toolbar(win_w, win_h);
+            let hover = if self.context_menu.is_some() { None } else { self.pointer };
+            draw_toolbar(cr, &layout, &self.canvas, &self.theme, hover, win_w);
+        }
+
+        // Right-click context menu
+        if let Some(menu) = self.context_menu.as_ref() {
+            draw_context_menu(cr, menu, &self.theme, self.pointer);
+        }
+
+        // Top toast
+        if let Some((msg, until)) = self.toast.as_ref()
+            && Instant::now() < *until
+        {
+            draw_toast(cr, msg, &self.theme, win_w);
         }
     }
 }
@@ -979,7 +1165,7 @@ fn main() {
         }
     };
 
-    let (img, name) = match io::load_image(cfg.filename.as_deref()) {
+    let (base, source_name) = match io::load_image(cfg.filename.as_deref()) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("sima: {e}");
@@ -987,7 +1173,88 @@ fn main() {
         }
     };
 
-    let event_loop = EventLoop::new().expect("wayland event loop");
-    let mut app = App::new(cfg, img, name);
-    event_loop.run_app(&mut app).expect("run app");
+    let (iw, ih) = (base.width(), base.height());
+    let init_w = (iw + 64).clamp(640, 1400);
+    let init_h = (ih + 120).clamp(440, 920);
+    let title = format!("sima — {source_name} ({iw}×{ih})");
+
+    let mut win = match WaylandWindow::connect(
+        &title,
+        "sima",
+        init_w,
+        init_h,
+        cfg.fullscreen,
+        cfg.no_window_decoration,
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("sima: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let mut app = App::new(cfg, base, source_name);
+
+    // Draw initial frame immediately
+    let _ = win.present(|cr, w, h| app.render(cr, w, h));
+    app.dirty = false;
+
+    while !app.should_exit {
+        // Compute poll timeout (for toast auto-hide, async file dialog, or theme live reload)
+        let mut timeout_ms: i32 = 1500;
+        if let Some((_, until)) = app.toast {
+            let now = Instant::now();
+            if now >= until {
+                app.toast = None;
+                app.dirty = true;
+                timeout_ms = 0;
+            } else {
+                let rem = (until - now).as_millis().min(500) as i32;
+                timeout_ms = timeout_ms.min(rem.max(10));
+            }
+        }
+        if app.save_dialog_rx.is_some() {
+            timeout_ms = timeout_ms.min(80);
+        }
+
+        let events = match win.poll_events(timeout_ms) {
+            Ok(ev) => ev,
+            Err(e) => {
+                eprintln!("sima: {e}");
+                break;
+            }
+        };
+
+        for ev in events {
+            app.handle_event(ev, &mut win);
+            if app.should_exit {
+                break;
+            }
+        }
+
+        app.poll_save_dialog(&mut win);
+
+        // Live-reload GTK theme every ~1.5s
+        if app.last_theme_check.elapsed() >= Duration::from_millis(1500) {
+            app.last_theme_check = Instant::now();
+            if app.theme.reload_if_changed() {
+                app.invalidate_cache();
+            }
+        }
+
+        // Update compositor cursor shape per region
+        let cursor = app.compute_cursor(win.width() as f64, win.height() as f64);
+        win.set_cursor(cursor);
+
+        // Update window title if crop changed
+        if app.dirty {
+            let (cw, ch) = app.canvas.img_size();
+            win.set_title(&format!("sima — {} ({cw}×{ch})", app.title_base));
+            if let Err(e) = win.present(|cr, w, h| app.render(cr, w, h)) {
+                eprintln!("sima: 渲染失败: {e}");
+                break;
+            }
+            app.dirty = false;
+        }
+    }
 }

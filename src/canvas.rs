@@ -1,9 +1,4 @@
-use image::RgbaImage;
-use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut, Rect, Stroke, Transform,
-};
-
-use crate::font::FontFace;
+use crate::ffi::{Context, Surface, measure_text_standalone};
 use crate::theme::Rgba;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,12 +53,12 @@ impl Tool {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pt {
-    pub x: f32,
-    pub y: f32,
+    pub x: f64,
+    pub y: f64,
 }
 
 impl Pt {
-    pub fn new(x: f32, y: f32) -> Self {
+    pub fn new(x: f64, y: f64) -> Self {
         Self { x, y }
     }
 }
@@ -82,10 +77,10 @@ impl CropRect {
     }
 
     pub fn from_pts(a: Pt, b: Pt, max_w: u32, max_h: u32) -> Option<Self> {
-        let x0 = a.x.min(b.x).clamp(0.0, max_w as f32).round() as u32;
-        let y0 = a.y.min(b.y).clamp(0.0, max_h as f32).round() as u32;
-        let x1 = a.x.max(b.x).clamp(0.0, max_w as f32).round() as u32;
-        let y1 = a.y.max(b.y).clamp(0.0, max_h as f32).round() as u32;
+        let x0 = a.x.min(b.x).clamp(0.0, max_w as f64).round() as u32;
+        let y0 = a.y.min(b.y).clamp(0.0, max_h as f64).round() as u32;
+        let x1 = a.x.max(b.x).clamp(0.0, max_w as f64).round() as u32;
+        let y1 = a.y.max(b.y).clamp(0.0, max_h as f64).round() as u32;
         let w = x1.saturating_sub(x0);
         let h = y1.saturating_sub(y0);
         if w >= 8 && h >= 8 {
@@ -101,38 +96,38 @@ pub enum Annotation {
     Brush {
         points: Vec<Pt>,
         color: Rgba,
-        width: f32,
+        width: f64,
     },
     Highlighter {
         points: Vec<Pt>,
         color: Rgba,
-        width: f32,
+        width: f64,
     },
     Arrow {
         start: Pt,
         end: Pt,
         color: Rgba,
-        width: f32,
+        width: f64,
     },
     Rect {
         start: Pt,
         end: Pt,
         color: Rgba,
-        width: f32,
+        width: f64,
         filled: bool,
     },
     Ellipse {
         start: Pt,
         end: Pt,
         color: Rgba,
-        width: f32,
+        width: f64,
         filled: bool,
     },
     Line {
         start: Pt,
         end: Pt,
         color: Rgba,
-        width: f32,
+        width: f64,
     },
     Mosaic {
         start: Pt,
@@ -148,25 +143,25 @@ pub enum Annotation {
         pos: Pt,
         number: u32,
         color: Rgba,
-        radius: f32,
+        radius: f64,
     },
     Text {
         pos: Pt,
         text: String,
         color: Rgba,
-        size: f32,
+        size: f64,
         with_bg: bool,
     },
 }
 
 impl Annotation {
-    pub fn bounds(&self, font: &FontFace) -> (f32, f32, f32, f32) {
+    pub fn bounds(&self, font_family: &str) -> (f64, f64, f64, f64) {
         match self {
             Annotation::Brush { points, width, .. } | Annotation::Highlighter { points, width, .. } => {
                 if points.is_empty() {
                     return (0.0, 0.0, 0.0, 0.0);
                 }
-                let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
                 for p in points {
                     min_x = min_x.min(p.x);
                     min_y = min_y.min(p.y);
@@ -201,14 +196,14 @@ impl Annotation {
                 pos.y + radius,
             ),
             Annotation::Text { pos, text, size, .. } => {
-                let (w, h) = font.measure(if text.is_empty() { " " } else { text }, *size);
+                let (w, h) = measure_text_standalone(if text.is_empty() { " " } else { text }, font_family, *size);
                 (pos.x - 6.0, pos.y - 4.0, pos.x + w.max(24.0) + 6.0, pos.y + h + 4.0)
             }
         }
     }
 
-    pub fn hit_test(&self, p: Pt, font: &FontFace) -> bool {
-        let (x0, y0, x1, y1) = self.bounds(font);
+    pub fn hit_test(&self, p: Pt, font_family: &str) -> bool {
+        let (x0, y0, x1, y1) = self.bounds(font_family);
         if p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1 {
             return false;
         }
@@ -219,14 +214,14 @@ impl Annotation {
             Annotation::Brush { points, width, .. } | Annotation::Highlighter { points, width, .. } => {
                 let tol = (*width * 1.4).max(10.0);
                 points.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= tol)
-                    || points.first().is_some_and(|&q| ((p.x - q.x).hypot(p.y - q.y)) <= tol)
+                    || points.first().is_some_and(|&q| (p.x - q.x).hypot(p.y - q.y) <= tol)
             }
             Annotation::Marker { pos, radius, .. } => (p.x - pos.x).hypot(p.y - pos.y) <= *radius + 4.0,
             _ => true,
         }
     }
 
-    pub fn translate(&mut self, dx: f32, dy: f32) {
+    pub fn translate(&mut self, dx: f64, dy: f64) {
         match self {
             Annotation::Brush { points, .. } | Annotation::Highlighter { points, .. } => {
                 for p in points {
@@ -273,8 +268,7 @@ pub const PRESET_COLORS: [Rgba; 7] = [
 ];
 
 pub struct Canvas {
-    /// Original full-resolution pre-multiplied pixmap (never mutated).
-    pub base_pix: Pixmap,
+    pub base: Surface,
     pub crop: CropRect,
     pub annotations: Vec<Annotation>,
     pub active: Option<Annotation>,
@@ -282,8 +276,8 @@ pub struct Canvas {
     pub selected: Option<usize>,
     pub tool: Tool,
     pub color: Rgba,
-    pub stroke_width: f32,
-    pub font_size: f32,
+    pub stroke_width: f64,
+    pub font_size: f64,
     pub filled: bool,
     pub next_marker: u32,
     undo: Vec<Snapshot>,
@@ -292,12 +286,10 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub fn new(base: RgbaImage, initial_tool: Tool) -> Self {
-        let (w, h) = base.dimensions();
-        let base_pix = rgba_to_pixmap(&base);
-        drop(base);
+    pub fn new(base: Surface, initial_tool: Tool) -> Self {
+        let (w, h) = (base.width(), base.height());
         Self {
-            base_pix,
+            base,
             crop: CropRect::full(w, h),
             annotations: Vec::new(),
             active: None,
@@ -340,9 +332,7 @@ impl Canvas {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo.pop() else {
-            return false;
-        };
+        let Some(prev) = self.undo.pop() else { return false };
         self.redo.push(Snapshot {
             annotations: std::mem::replace(&mut self.annotations, prev.annotations),
             crop: std::mem::replace(&mut self.crop, prev.crop),
@@ -354,9 +344,7 @@ impl Canvas {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else {
-            return false;
-        };
+        let Some(next) = self.redo.pop() else { return false };
         self.undo.push(Snapshot {
             annotations: std::mem::replace(&mut self.annotations, next.annotations),
             crop: std::mem::replace(&mut self.crop, next.crop),
@@ -389,13 +377,10 @@ impl Canvas {
     }
 
     pub fn commit_crop(&mut self) -> bool {
-        let Some((a, b)) = self.pending_crop.take() else {
-            return false;
-        };
-        let (bw, bh) = (self.base_pix.width(), self.base_pix.height());
-        // Convert crop-local pts into base image coords.
-        let a_base = Pt::new(a.x + self.crop.x as f32, a.y + self.crop.y as f32);
-        let b_base = Pt::new(b.x + self.crop.x as f32, b.y + self.crop.y as f32);
+        let Some((a, b)) = self.pending_crop.take() else { return false };
+        let (bw, bh) = (self.base.width(), self.base.height());
+        let a_base = Pt::new(a.x + self.crop.x as f64, a.y + self.crop.y as f64);
+        let b_base = Pt::new(b.x + self.crop.x as f64, b.y + self.crop.y as f64);
         if let Some(new_crop) = CropRect::from_pts(a_base, b_base, bw, bh) {
             self.push_undo();
             self.crop = new_crop;
@@ -407,9 +392,7 @@ impl Canvas {
     }
 
     pub fn delete_selected(&mut self) -> bool {
-        let Some(idx) = self.selected.take() else {
-            return false;
-        };
+        let Some(idx) = self.selected.take() else { return false };
         if idx < self.annotations.len() {
             self.push_undo();
             self.annotations.remove(idx);
@@ -419,46 +402,38 @@ impl Canvas {
         false
     }
 
-    pub fn hit_test(&self, base_pt: Pt, font: &FontFace) -> Option<usize> {
+    pub fn hit_test(&self, base_pt: Pt, font_family: &str) -> Option<usize> {
         for (i, ann) in self.annotations.iter().enumerate().rev() {
-            if ann.hit_test(base_pt, font) {
+            if ann.hit_test(base_pt, font_family) {
                 return Some(i);
             }
         }
         None
     }
 
-    /// Render the cropped canvas + all committed & active annotations at full native resolution.
-    pub fn render_cropped(&self, font: &FontFace, include_active: bool) -> Pixmap {
-        let mut pix = Pixmap::new(self.crop.w.max(1), self.crop.h.max(1)).expect("pixmap");
-        let bw = self.base_pix.width() as usize;
+    /// Render the cropped image + committed annotations into a full-res Cairo Surface.
+    pub fn render_cropped(&self, font_family: &str) -> Surface {
+        let mut surf = Surface::new(self.crop.w.max(1), self.crop.h.max(1)).expect("render surface");
+        let bw = self.base.stride();
         let cw = self.crop.w as usize;
         let ch = self.crop.h as usize;
-        let src = self.base_pix.data();
-        let dst = pix.data_mut();
+        let dst_stride = surf.stride();
+        let src = self.base.data();
+        let dst = surf.data_mut();
         for row in 0..ch {
             let sy = self.crop.y as usize + row;
-            let s_off = (sy * bw + self.crop.x as usize) * 4;
-            let d_off = row * cw * 4;
+            let s_off = sy * bw + self.crop.x as usize * 4;
+            let d_off = row * dst_stride;
             dst[d_off..d_off + cw * 4].copy_from_slice(&src[s_off..s_off + cw * 4]);
         }
+        surf.mark_dirty();
 
-        let ox = -(self.crop.x as f32);
-        let oy = -(self.crop.y as f32);
-        let mut pm = pix.as_mut();
+        let ox = -(self.crop.x as f64);
+        let oy = -(self.crop.y as f64);
         for ann in &self.annotations {
-            draw_annotation(&mut pm, ann, ox, oy, font);
+            draw_annotation(&mut surf, ann, ox, oy, font_family);
         }
-        if include_active && let Some(ann) = &self.active {
-            draw_annotation(&mut pm, ann, ox, oy, font);
-        }
-        pix
-    }
-
-    /// Export final un-premultiplied RGBA image for saving / clipboard copy.
-    pub fn render_export(&self, font: &FontFace) -> RgbaImage {
-        let pix = self.render_cropped(font, false);
-        pixmap_to_rgba(&pix)
+        surf
     }
 }
 
@@ -469,7 +444,7 @@ pub fn snap_angle(start: Pt, end: Pt) -> Pt {
     if len < 1e-3 {
         return end;
     }
-    let step = std::f32::consts::FRAC_PI_4;
+    let step = std::f64::consts::FRAC_PI_4;
     let ang = (dy.atan2(dx) / step).round() * step;
     Pt::new(start.x + len * ang.cos(), start.y + len * ang.sin())
 }
@@ -481,287 +456,205 @@ pub fn snap_square(start: Pt, end: Pt) -> Pt {
     Pt::new(start.x + side * dx.signum(), start.y + side * dy.signum())
 }
 
-pub fn draw_annotation(pix: &mut PixmapMut<'_>, ann: &Annotation, ox: f32, oy: f32, font: &FontFace) {
+pub fn draw_annotation(surf: &mut Surface, ann: &Annotation, ox: f64, oy: f64, font_family: &str) {
+    match ann {
+        Annotation::Mosaic { start, end, block } => {
+            apply_mosaic(surf, start.x + ox, start.y + oy, end.x + ox, end.y + oy, (*block).max(4));
+            return;
+        }
+        Annotation::Blur { start, end, radius } => {
+            apply_box_blur(surf, start.x + ox, start.y + oy, end.x + ox, end.y + oy, (*radius).max(2));
+            return;
+        }
+        _ => {}
+    }
+
+    let cr = surf.context();
     match ann {
         Annotation::Brush { points, color, width } => {
-            draw_polyline(pix, points, ox, oy, *color, *width);
+            draw_polyline(&cr, points, ox, oy, *color, *width);
         }
         Annotation::Highlighter { points, color, width } => {
-            let c = color.with_alpha(96);
-            draw_polyline(pix, points, ox, oy, c, (*width * 3.5).max(16.0));
+            draw_polyline(&cr, points, ox, oy, color.with_alpha(96), (*width * 3.5).max(16.0));
         }
         Annotation::Line { start, end, color, width } => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(start.x + ox, start.y + oy);
-            pb.line_to(end.x + ox, end.y + oy);
-            if let Some(path) = pb.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(color.to_skia());
-                paint.anti_alias = true;
-                let stroke = Stroke {
-                    width: *width,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
+            cr.set_color(*color);
+            cr.set_line_width(*width);
+            cr.set_round_caps();
+            cr.move_to(start.x + ox, start.y + oy);
+            cr.line_to(end.x + ox, end.y + oy);
+            cr.stroke();
         }
         Annotation::Arrow { start, end, color, width } => {
-            let sx = start.x + ox;
-            let sy = start.y + oy;
-            let ex = end.x + ox;
-            let ey = end.y + oy;
-            let dx = ex - sx;
-            let dy = ey - sy;
+            let (sx, sy) = (start.x + ox, start.y + oy);
+            let (ex, ey) = (end.x + ox, end.y + oy);
+            let (dx, dy) = (ex - sx, ey - sy);
             let len = dx.hypot(dy);
             if len < 1.0 {
                 return;
             }
             let head_len = (*width * 3.6).clamp(14.0, 34.0).min(len * 0.65);
             let head_w = head_len * 0.52;
-            let ux = dx / len;
-            let uy = dy / len;
-            let px = -uy;
-            let py = ux;
+            let (ux, uy) = (dx / len, dy / len);
+            let (px, py) = (-uy, ux);
+            let (bx, by) = (ex - ux * head_len * 0.82, ey - uy * head_len * 0.82);
 
-            let base_x = ex - ux * head_len * 0.82;
-            let base_y = ey - uy * head_len * 0.82;
+            cr.set_color(*color);
+            cr.set_line_width(*width);
+            cr.set_round_caps();
+            cr.move_to(sx, sy);
+            cr.line_to(bx, by);
+            cr.stroke();
 
-            let mut paint = Paint::default();
-            paint.set_color(color.to_skia());
-            paint.anti_alias = true;
-
-            // Shaft (stops cleanly at head base)
-            let mut shaft = PathBuilder::new();
-            shaft.move_to(sx, sy);
-            shaft.line_to(base_x, base_y);
-            if let Some(path) = shaft.finish() {
-                let stroke = Stroke {
-                    width: *width,
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                };
-                pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
-
-            // Filled crisp arrowhead
-            let mut head = PathBuilder::new();
-            head.move_to(ex, ey);
-            head.line_to(ex - ux * head_len + px * head_w, ey - uy * head_len + py * head_w);
-            head.line_to(base_x, base_y);
-            head.line_to(ex - ux * head_len - px * head_w, ey - uy * head_len - py * head_w);
-            head.close();
-            if let Some(path) = head.finish() {
-                pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-            }
+            cr.new_path();
+            cr.move_to(ex, ey);
+            cr.line_to(ex - ux * head_len + px * head_w, ey - uy * head_len + py * head_w);
+            cr.line_to(bx, by);
+            cr.line_to(ex - ux * head_len - px * head_w, ey - uy * head_len - py * head_w);
+            cr.close_path();
+            cr.fill();
         }
         Annotation::Rect { start, end, color, width, filled } => {
             let x = start.x.min(end.x) + ox;
             let y = start.y.min(end.y) + oy;
             let w = (end.x - start.x).abs();
             let h = (end.y - start.y).abs();
-            if let Some(rect) = Rect::from_xywh(x, y, w.max(0.5), h.max(0.5)) {
-                let path = PathBuilder::from_rect(rect);
-                let mut paint = Paint::default();
-                paint.anti_alias = true;
-                if *filled {
-                    paint.set_color(color.with_alpha(64).to_skia());
-                    pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-                }
-                paint.set_color(color.to_skia());
-                let stroke = Stroke {
-                    width: *width,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            cr.rectangle(x, y, w.max(0.5), h.max(0.5));
+            if *filled {
+                cr.set_color(color.with_alpha(64));
+                cr.fill_preserve();
             }
+            cr.set_color(*color);
+            cr.set_line_width(*width);
+            cr.set_round_caps();
+            cr.stroke();
         }
         Annotation::Ellipse { start, end, color, width, filled } => {
-            let x = start.x.min(end.x) + ox;
-            let y = start.y.min(end.y) + oy;
-            let w = (end.x - start.x).abs();
-            let h = (end.y - start.y).abs();
-            if let Some(rect) = Rect::from_xywh(x, y, w.max(0.5), h.max(0.5))
-                && let Some(path) = PathBuilder::from_oval(rect)
-            {
-                let mut paint = Paint::default();
-                paint.anti_alias = true;
-                if *filled {
-                    paint.set_color(color.with_alpha(64).to_skia());
-                    pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-                }
-                paint.set_color(color.to_skia());
-                let stroke = Stroke {
-                    width: *width,
-                    ..Stroke::default()
-                };
-                pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            let cx = (start.x + end.x) * 0.5 + ox;
+            let cy = (start.y + end.y) * 0.5 + oy;
+            let rx = ((end.x - start.x).abs() * 0.5).max(0.5);
+            let ry = ((end.y - start.y).abs() * 0.5).max(0.5);
+            cr.save();
+            cr.translate(cx, cy);
+            cr.scale(rx, ry);
+            cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+            cr.restore();
+            if *filled {
+                cr.set_color(color.with_alpha(64));
+                cr.fill_preserve();
             }
-        }
-        Annotation::Mosaic { start, end, block } => {
-            apply_mosaic(pix, start.x + ox, start.y + oy, end.x + ox, end.y + oy, (*block).max(4));
-        }
-        Annotation::Blur { start, end, radius } => {
-            apply_box_blur(pix, start.x + ox, start.y + oy, end.x + ox, end.y + oy, (*radius).max(2));
+            cr.set_color(*color);
+            cr.set_line_width(*width);
+            cr.stroke();
         }
         Annotation::Marker { pos, number, color, radius } => {
-            let cx = pos.x + ox;
-            let cy = pos.y + oy;
-            if let Some(path) = PathBuilder::from_circle(cx, cy, *radius) {
-                let mut paint = Paint::default();
-                paint.anti_alias = true;
-                paint.set_color(color.to_skia());
-                pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-                // Crisp outer ring for contrast on similar backgrounds
-                paint.set_color(Rgba(255, 255, 255, 220).to_skia());
-                let stroke = Stroke { width: 2.0, ..Stroke::default() };
-                pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
+            let (cx, cy) = (pos.x + ox, pos.y + oy);
+            cr.arc(cx, cy, *radius, 0.0, std::f64::consts::TAU);
+            cr.set_color(*color);
+            cr.fill_preserve();
+            cr.set_color(Rgba(255, 255, 255, 220));
+            cr.set_line_width(2.0);
+            cr.stroke();
             let luma = (color.0 as u32 * 299 + color.1 as u32 * 587 + color.2 as u32 * 114) / 1000;
             let fg = if luma > 160 { Rgba::rgb(20, 20, 24) } else { Rgba::rgb(255, 255, 255) };
             let txt = number.to_string();
-            let sz = if *number >= 10 { *radius * 1.15 } else { *radius * 1.35 };
-            font.draw_centered(pix, &txt, cx, cy, sz, fg);
+            let sz = if *number >= 10 { *radius * 1.05 } else { *radius * 1.25 };
+            cr.draw_text_centered(&txt, cx, cy, font_family, sz, fg);
         }
         Annotation::Text { pos, text, color, size, with_bg } => {
-            let x = pos.x + ox;
-            let y = pos.y + oy;
+            let (x, y) = (pos.x + ox, pos.y + oy);
             if *with_bg && !text.is_empty() {
-                let (tw, th) = font.measure(text, *size);
+                let (tw, th) = cr.measure_text(text, font_family, *size);
                 let luma = (color.0 as u32 * 299 + color.1 as u32 * 587 + color.2 as u32 * 114) / 1000;
-                let bg = if luma > 120 { Rgba(18, 20, 24, 185) } else { Rgba(248, 250, 252, 200) };
-                fill_rounded_rect(pix, x - 6.0, y - 4.0, tw + 12.0, th + 8.0, 6.0, bg);
+                let bg = if luma > 120 { Rgba(18, 20, 24, 190) } else { Rgba(248, 250, 252, 205) };
+                cr.fill_rounded_rect(x - 6.0, y - 4.0, tw + 12.0, th + 8.0, 6.0, bg);
             }
-            font.draw(pix, text, x, y, *size, *color);
+            cr.draw_text(text, x, y, font_family, *size, *color);
         }
+        Annotation::Mosaic { .. } | Annotation::Blur { .. } => {}
     }
 }
 
-fn draw_polyline(pix: &mut PixmapMut<'_>, points: &[Pt], ox: f32, oy: f32, color: Rgba, width: f32) {
+fn draw_polyline(cr: &Context, points: &[Pt], ox: f64, oy: f64, color: Rgba, width: f64) {
     if points.is_empty() {
         return;
     }
-    let mut paint = Paint::default();
-    paint.set_color(color.to_skia());
-    paint.anti_alias = true;
+    cr.set_color(color);
     if points.len() == 1 {
-        if let Some(path) = PathBuilder::from_circle(points[0].x + ox, points[0].y + oy, width * 0.5) {
-            pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-        }
+        cr.arc(points[0].x + ox, points[0].y + oy, width * 0.5, 0.0, std::f64::consts::TAU);
+        cr.fill();
         return;
     }
-    let mut pb = PathBuilder::new();
-    pb.move_to(points[0].x + ox, points[0].y + oy);
+    cr.set_line_width(width);
+    cr.set_round_caps();
+    cr.move_to(points[0].x + ox, points[0].y + oy);
     if points.len() == 2 {
-        pb.line_to(points[1].x + ox, points[1].y + oy);
+        cr.line_to(points[1].x + ox, points[1].y + oy);
     } else {
         for i in 1..points.len() - 1 {
-            let mid_x = (points[i].x + points[i + 1].x) * 0.5 + ox;
-            let mid_y = (points[i].y + points[i + 1].y) * 0.5 + oy;
-            pb.quad_to(points[i].x + ox, points[i].y + oy, mid_x, mid_y);
+            let p0 = points[i - 1];
+            let p1 = points[i];
+            let p2 = points[i + 1];
+            let mid_x = (p1.x + p2.x) * 0.5 + ox;
+            let mid_y = (p1.y + p2.y) * 0.5 + oy;
+            let cx1 = (p0.x + p1.x) * 0.5 + ox;
+            let cy1 = (p0.y + p1.y) * 0.5 + oy;
+            // Convert quadratic (cx1,cy1)->(p1)->(mid) to smooth cubic
+            let c1x = cx1 + (2.0 / 3.0) * (p1.x + ox - cx1);
+            let c1y = cy1 + (2.0 / 3.0) * (p1.y + oy - cy1);
+            let c2x = mid_x + (2.0 / 3.0) * (p1.x + ox - mid_x);
+            let c2y = mid_y + (2.0 / 3.0) * (p1.y + oy - mid_y);
+            cr.curve_to(c1x, c1y, c2x, c2y, mid_x, mid_y);
         }
         let last = points[points.len() - 1];
-        pb.line_to(last.x + ox, last.y + oy);
+        cr.line_to(last.x + ox, last.y + oy);
     }
-    if let Some(path) = pb.finish() {
-        let stroke = Stroke {
-            width,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
+    cr.stroke();
 }
 
-pub fn fill_rounded_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgba) {
-    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        let mut paint = Paint::default();
-        paint.set_color(color.to_skia());
-        paint.anti_alias = true;
-        pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-pub fn stroke_rounded_rect(pix: &mut PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, color: Rgba) {
-    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        let mut paint = Paint::default();
-        paint.set_color(color.to_skia());
-        paint.anti_alias = true;
-        let stroke = Stroke { width, ..Stroke::default() };
-        pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
-}
-
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
-    let k = r * 0.552_284_8;
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-    pb.close();
-    pb.finish()
-}
-
-fn clamp_region(pix: &PixmapMut<'_>, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<(usize, usize, usize, usize)> {
-    let pw = pix.width() as f32;
-    let ph = pix.height() as f32;
+fn clamp_region(surf: &Surface, x0: f64, y0: f64, x1: f64, y1: f64) -> Option<(usize, usize, usize, usize)> {
+    let pw = surf.width() as f64;
+    let ph = surf.height() as f64;
     let rx0 = x0.min(x1).clamp(0.0, pw).floor() as usize;
     let ry0 = y0.min(y1).clamp(0.0, ph).floor() as usize;
     let rx1 = x0.max(x1).clamp(0.0, pw).ceil() as usize;
     let ry1 = y0.max(y1).clamp(0.0, ph).ceil() as usize;
-    if rx1 > rx0 && ry1 > ry0 {
-        Some((rx0, ry0, rx1, ry1))
-    } else {
-        None
-    }
+    if rx1 > rx0 && ry1 > ry0 { Some((rx0, ry0, rx1, ry1)) } else { None }
 }
 
-fn apply_mosaic(pix: &mut PixmapMut<'_>, x0: f32, y0: f32, x1: f32, y1: f32, block: u32) {
-    let Some((rx0, ry0, rx1, ry1)) = clamp_region(pix, x0, y0, x1, y1) else {
-        return;
-    };
-    let pw = pix.width() as usize;
+fn apply_mosaic(surf: &mut Surface, x0: f64, y0: f64, x1: f64, y1: f64, block: u32) {
+    let Some((rx0, ry0, rx1, ry1)) = clamp_region(surf, x0, y0, x1, y1) else { return };
+    let stride = surf.stride();
     let b = block as usize;
-    let data = pix.data_mut();
+    let data = surf.data_mut();
     let mut by = ry0;
     while by < ry1 {
         let by_end = (by + b).min(ry1);
         let mut bx = rx0;
         while bx < rx1 {
             let bx_end = (bx + b).min(rx1);
-            let (mut sr, mut sg, mut sb, mut sa, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let (mut s0, mut s1, mut s2, mut s3, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
             for y in by..by_end {
+                let row = y * stride;
                 for x in bx..bx_end {
-                    let i = (y * pw + x) * 4;
-                    sr += data[i] as u64;
-                    sg += data[i + 1] as u64;
-                    sb += data[i + 2] as u64;
-                    sa += data[i + 3] as u64;
+                    let i = row + x * 4;
+                    s0 += data[i] as u64;
+                    s1 += data[i + 1] as u64;
+                    s2 += data[i + 2] as u64;
+                    s3 += data[i + 3] as u64;
                     n += 1;
                 }
             }
             if n > 0 {
-                let (r, g, bl, a) = ((sr / n) as u8, (sg / n) as u8, (sb / n) as u8, (sa / n) as u8);
+                let (c0, c1, c2, c3) = ((s0 / n) as u8, (s1 / n) as u8, (s2 / n) as u8, (s3 / n) as u8);
                 for y in by..by_end {
+                    let row = y * stride;
                     for x in bx..bx_end {
-                        let i = (y * pw + x) * 4;
-                        data[i] = r;
-                        data[i + 1] = g;
-                        data[i + 2] = bl;
-                        data[i + 3] = a;
+                        let i = row + x * 4;
+                        data[i] = c0;
+                        data[i + 1] = c1;
+                        data[i + 2] = c2;
+                        data[i + 3] = c3;
                     }
                 }
             }
@@ -769,81 +662,78 @@ fn apply_mosaic(pix: &mut PixmapMut<'_>, x0: f32, y0: f32, x1: f32, y1: f32, blo
         }
         by = by_end;
     }
+    surf.mark_dirty();
 }
 
-/// 2-pass separable box blur on the specified region (fast Gaussian approximation).
-fn apply_box_blur(pix: &mut PixmapMut<'_>, x0: f32, y0: f32, x1: f32, y1: f32, radius: u32) {
-    let Some((rx0, ry0, rx1, ry1)) = clamp_region(pix, x0, y0, x1, y1) else {
-        return;
-    };
-    let pw = pix.width() as usize;
+fn apply_box_blur(surf: &mut Surface, x0: f64, y0: f64, x1: f64, y1: f64, radius: u32) {
+    let Some((rx0, ry0, rx1, ry1)) = clamp_region(surf, x0, y0, x1, y1) else { return };
+    let stride = surf.stride();
     let rw = rx1 - rx0;
     let rh = ry1 - ry0;
-    let r = (radius as usize).min(24).max(1);
-    let data = pix.data_mut();
+    let r = (radius as usize).clamp(1, 24);
+    let data = surf.data_mut();
 
     let mut buf = vec![0u8; rw * rh * 4];
     for y in 0..rh {
-        let s = ((ry0 + y) * pw + rx0) * 4;
+        let s = (ry0 + y) * stride + rx0 * 4;
         let d = y * rw * 4;
         buf[d..d + rw * 4].copy_from_slice(&data[s..s + rw * 4]);
     }
     let mut tmp = vec![0u8; rw * rh * 4];
 
     for _ in 0..2 {
-        // Horizontal pass: buf -> tmp
         for y in 0..rh {
             let row = y * rw * 4;
             for x in 0..rw {
-                let x_start = x.saturating_sub(r);
-                let x_end = (x + r + 1).min(rw);
-                let count = (x_end - x_start) as u32;
-                let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
-                for k in x_start..x_end {
+                let xs = x.saturating_sub(r);
+                let xe = (x + r + 1).min(rw);
+                let cnt = (xe - xs) as u32;
+                let (mut s0, mut s1, mut s2, mut s3) = (0u32, 0u32, 0u32, 0u32);
+                for k in xs..xe {
                     let i = row + k * 4;
-                    sr += buf[i] as u32;
-                    sg += buf[i + 1] as u32;
-                    sb += buf[i + 2] as u32;
-                    sa += buf[i + 3] as u32;
+                    s0 += buf[i] as u32;
+                    s1 += buf[i + 1] as u32;
+                    s2 += buf[i + 2] as u32;
+                    s3 += buf[i + 3] as u32;
                 }
                 let o = row + x * 4;
-                tmp[o] = (sr / count) as u8;
-                tmp[o + 1] = (sg / count) as u8;
-                tmp[o + 2] = (sb / count) as u8;
-                tmp[o + 3] = (sa / count) as u8;
+                tmp[o] = (s0 / cnt) as u8;
+                tmp[o + 1] = (s1 / cnt) as u8;
+                tmp[o + 2] = (s2 / cnt) as u8;
+                tmp[o + 3] = (s3 / cnt) as u8;
             }
         }
-        // Vertical pass: tmp -> buf
         for x in 0..rw {
             for y in 0..rh {
-                let y_start = y.saturating_sub(r);
-                let y_end = (y + r + 1).min(rh);
-                let count = (y_end - y_start) as u32;
-                let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
-                for k in y_start..y_end {
+                let ys = y.saturating_sub(r);
+                let ye = (y + r + 1).min(rh);
+                let cnt = (ye - ys) as u32;
+                let (mut s0, mut s1, mut s2, mut s3) = (0u32, 0u32, 0u32, 0u32);
+                for k in ys..ye {
                     let i = (k * rw + x) * 4;
-                    sr += tmp[i] as u32;
-                    sg += tmp[i + 1] as u32;
-                    sb += tmp[i + 2] as u32;
-                    sa += tmp[i + 3] as u32;
+                    s0 += tmp[i] as u32;
+                    s1 += tmp[i + 1] as u32;
+                    s2 += tmp[i + 2] as u32;
+                    s3 += tmp[i + 3] as u32;
                 }
                 let o = (y * rw + x) * 4;
-                buf[o] = (sr / count) as u8;
-                buf[o + 1] = (sg / count) as u8;
-                buf[o + 2] = (sb / count) as u8;
-                buf[o + 3] = (sa / count) as u8;
+                buf[o] = (s0 / cnt) as u8;
+                buf[o + 1] = (s1 / cnt) as u8;
+                buf[o + 2] = (s2 / cnt) as u8;
+                buf[o + 3] = (s3 / cnt) as u8;
             }
         }
     }
 
     for y in 0..rh {
         let s = y * rw * 4;
-        let d = ((ry0 + y) * pw + rx0) * 4;
+        let d = (ry0 + y) * stride + rx0 * 4;
         data[d..d + rw * 4].copy_from_slice(&buf[s..s + rw * 4]);
     }
+    surf.mark_dirty();
 }
 
-fn dist_to_segment(p: Pt, a: Pt, b: Pt) -> f32 {
+fn dist_to_segment(p: Pt, a: Pt, b: Pt) -> f64 {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let l2 = dx * dx + dy * dy;
@@ -854,48 +744,14 @@ fn dist_to_segment(p: Pt, a: Pt, b: Pt) -> f32 {
     (p.x - (a.x + t * dx)).hypot(p.y - (a.y + t * dy))
 }
 
-fn rgba_to_pixmap(img: &RgbaImage) -> Pixmap {
-    let (w, h) = img.dimensions();
-    let mut pix = Pixmap::new(w.max(1), h.max(1)).expect("pixmap");
-    let dst = pix.data_mut();
-    for (s, d) in img.as_raw().chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        let a = s[3] as u16;
-        d[0] = ((s[0] as u16 * a + 127) / 255) as u8;
-        d[1] = ((s[1] as u16 * a + 127) / 255) as u8;
-        d[2] = ((s[2] as u16 * a + 127) / 255) as u8;
-        d[3] = s[3];
-    }
-    pix
-}
-
-fn pixmap_to_rgba(pix: &Pixmap) -> RgbaImage {
-    let (w, h) = (pix.width(), pix.height());
-    let mut out = vec![0u8; (w * h * 4) as usize];
-    for (s, d) in pix.data().chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        let a = s[3];
-        if a == 0 {
-            d.copy_from_slice(&[0, 0, 0, 0]);
-        } else if a == 255 {
-            d.copy_from_slice(s);
-        } else {
-            let af = 255.0 / a as f32;
-            d[0] = (s[0] as f32 * af).round().min(255.0) as u8;
-            d[1] = (s[1] as f32 * af).round().min(255.0) as u8;
-            d[2] = (s[2] as f32 * af).round().min(255.0) as u8;
-            d[3] = a;
-        }
-    }
-    RgbaImage::from_raw(w, h, out).expect("rgba image")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn undo_redo_and_crop_work() {
-        let img = RgbaImage::from_pixel(200, 120, image::Rgba([40, 50, 60, 255]));
-        let mut c = Canvas::new(img, Tool::Brush);
+        let surf = Surface::new(200, 120).unwrap();
+        let mut c = Canvas::new(surf, Tool::Brush);
         assert_eq!(c.tool, Tool::Brush);
         assert!(!c.can_undo());
 
@@ -918,8 +774,8 @@ mod tests {
         assert!(c.redo());
         assert_eq!(c.img_size(), (100, 80));
 
-        let font = FontFace::load_system();
-        let exported = c.render_export(&font);
-        assert_eq!(exported.dimensions(), (100, 80));
+        let exported = c.render_cropped("Sans");
+        assert_eq!((exported.width(), exported.height()), (100, 80));
+        assert!(!exported.to_png_bytes().unwrap().is_empty());
     }
 }

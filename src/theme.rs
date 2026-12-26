@@ -12,41 +12,33 @@ impl Rgba {
     pub fn with_alpha(self, a: u8) -> Self {
         Self(self.0, self.1, self.2, a)
     }
-    pub fn to_skia(self) -> tiny_skia::Color {
-        tiny_skia::Color::from_rgba8(self.0, self.1, self.2, self.3)
-    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Theme {
-    /// Canvas backdrop behind the image.
     pub bg: Rgba,
-    /// Floating toolbar pill surface.
     pub surface: Rgba,
-    /// Hover pill surface.
     pub hover: Rgba,
-    /// Active button background.
     pub active_bg: Rgba,
-    /// Subtle border / divider.
     pub border: Rgba,
-    /// Primary text & icon color.
     pub text: Rgba,
-    /// Dimmed secondary text.
     pub text_dim: Rgba,
-    /// Accent color (GTK accent).
     pub accent: Rgba,
-    /// Text/icon on accent fill.
+    #[allow(dead_code)]
     pub accent_fg: Rgba,
-    /// Whether the theme is dark.
     pub dark: bool,
-    /// Last modification fingerprint of GTK CSS files for live theme sync.
+    /// System GTK font family (used by Pango with full Fontconfig fallback).
+    pub font_family: String,
     stamp: Vec<Option<SystemTime>>,
 }
 
 impl Theme {
     pub fn load() -> Self {
         let paths = gtk_css_paths();
-        let stamp = paths.iter().map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok())).collect();
+        let stamp = paths
+            .iter()
+            .map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()))
+            .collect();
         let mut defs = HashMap::new();
         let mut visited = HashSet::new();
         for p in &paths {
@@ -70,7 +62,8 @@ impl Theme {
             .unwrap_or(if dark { (236, 238, 242) } else { (34, 36, 40) });
         let accent_rgb = get(&["accent_bg_color", "accent_color", "theme_selected_bg_color"])
             .unwrap_or((106, 162, 245));
-        let accent_luma = (accent_rgb.0 as u32 * 299 + accent_rgb.1 as u32 * 587 + accent_rgb.2 as u32 * 114) / 1000;
+        let accent_luma =
+            (accent_rgb.0 as u32 * 299 + accent_rgb.1 as u32 * 587 + accent_rgb.2 as u32 * 114) / 1000;
         let accent_fg_rgb = get(&["accent_fg_color"])
             .unwrap_or(if accent_luma > 155 { (22, 24, 28) } else { (255, 255, 255) });
 
@@ -89,7 +82,7 @@ impl Theme {
 
         Theme {
             bg: Rgba::rgb(canvas_bg_rgb.0, canvas_bg_rgb.1, canvas_bg_rgb.2),
-            surface: Rgba(surface_rgb.0, surface_rgb.1, surface_rgb.2, if dark { 240 } else { 244 }),
+            surface: Rgba(surface_rgb.0, surface_rgb.1, surface_rgb.2, if dark { 242 } else { 246 }),
             hover: Rgba::rgb(hover_rgb.0, hover_rgb.1, hover_rgb.2),
             active_bg: Rgba::rgb(active_bg_rgb.0, active_bg_rgb.1, active_bg_rgb.2),
             border: Rgba(border_rgb.0, border_rgb.1, border_rgb.2, if dark { 190 } else { 180 }),
@@ -98,11 +91,11 @@ impl Theme {
             accent: Rgba::rgb(accent_rgb.0, accent_rgb.1, accent_rgb.2),
             accent_fg: Rgba::rgb(accent_fg_rgb.0, accent_fg_rgb.1, accent_fg_rgb.2),
             dark,
+            font_family: read_gtk_font_family(),
             stamp,
         }
     }
 
-    /// Returns true and reloads `self` if any GTK theme CSS file changed on disk.
     pub fn reload_if_changed(&mut self) -> bool {
         let paths = gtk_css_paths();
         let now: Vec<Option<SystemTime>> = paths
@@ -117,17 +110,46 @@ impl Theme {
     }
 }
 
-fn gtk_css_paths() -> Vec<PathBuf> {
-    let cfg = std::env::var_os("XDG_CONFIG_HOME")
+fn config_root() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn gtk_css_paths() -> Vec<PathBuf> {
+    let cfg = config_root();
     vec![
         cfg.join("gtk-3.0").join("colors.css"),
         cfg.join("gtk-3.0").join("gtk.css"),
         cfg.join("gtk-4.0").join("colors.css"),
         cfg.join("gtk-4.0").join("gtk.css"),
+        cfg.join("gtk-3.0").join("settings.ini"),
+        cfg.join("gtk-4.0").join("settings.ini"),
     ]
+}
+
+fn read_gtk_font_family() -> String {
+    let cfg = config_root();
+    for dir in ["gtk-4.0", "gtk-3.0"] {
+        if let Ok(text) = std::fs::read_to_string(cfg.join(dir).join("settings.ini")) {
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=')
+                    && k.trim() == "gtk-font-name"
+                {
+                    let val = v.trim();
+                    let fam = val
+                        .rsplit_once(' ')
+                        .and_then(|(f, sz)| sz.parse::<f32>().ok().map(|_| f.trim()))
+                        .unwrap_or(val);
+                    if !fam.is_empty() {
+                        return fam.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "Sans".to_string()
 }
 
 fn parse_css_file(
@@ -136,18 +158,14 @@ fn parse_css_file(
     visited: &mut HashSet<PathBuf>,
     depth: u8,
 ) {
-    if depth > 6 {
+    if depth > 6 || path.extension().and_then(|e| e.to_str()) != Some("css") {
         return;
     }
-    let Ok(canon) = std::fs::canonicalize(path) else {
-        return;
-    };
+    let Ok(canon) = std::fs::canonicalize(path) else { return };
     if !visited.insert(canon.clone()) {
         return;
     }
-    let Ok(text) = std::fs::read_to_string(&canon) else {
-        return;
-    };
+    let Ok(text) = std::fs::read_to_string(&canon) else { return };
     let dir = canon.parent().unwrap_or(Path::new("/"));
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -196,36 +214,28 @@ fn parse_color_expr(val: &str, defs: &HashMap<String, String>, depth: u8) -> Opt
         return parse_hex(hex);
     }
     if let Some(inner) = val.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
-        let parts: Vec<&str> = inner.split(',').collect();
-        if parts.len() == 3 {
-            return Some((
-                parts[0].trim().parse::<u8>().ok()?,
-                parts[1].trim().parse::<u8>().ok()?,
-                parts[2].trim().parse::<u8>().ok()?,
-            ));
+        let p: Vec<&str> = inner.split(',').collect();
+        if p.len() == 3 {
+            return Some((p[0].trim().parse().ok()?, p[1].trim().parse().ok()?, p[2].trim().parse().ok()?));
         }
     }
     if let Some(inner) = val.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')) {
-        let parts: Vec<&str> = inner.split(',').collect();
-        if parts.len() == 4 {
-            return Some((
-                parts[0].trim().parse::<u8>().ok()?,
-                parts[1].trim().parse::<u8>().ok()?,
-                parts[2].trim().parse::<u8>().ok()?,
-            ));
+        let p: Vec<&str> = inner.split(',').collect();
+        if p.len() == 4 {
+            return Some((p[0].trim().parse().ok()?, p[1].trim().parse().ok()?, p[2].trim().parse().ok()?));
         }
     }
-    if let Some(inner) = val.strip_prefix("alpha(").and_then(|s| s.strip_suffix(')')) {
-        if let Some((c, _)) = inner.split_once(',') {
-            return parse_color_expr(c, defs, depth + 1);
-        }
+    if let Some(inner) = val.strip_prefix("alpha(").and_then(|s| s.strip_suffix(')'))
+        && let Some((c, _)) = inner.split_once(',')
+    {
+        return parse_color_expr(c, defs, depth + 1);
     }
     if let Some(inner) = val.strip_prefix("mix(").and_then(|s| s.strip_suffix(')')) {
-        let parts: Vec<&str> = inner.split(',').collect();
-        if parts.len() == 3 {
-            let a = parse_color_expr(parts[0], defs, depth + 1)?;
-            let b = parse_color_expr(parts[1], defs, depth + 1)?;
-            let t = parts[2].trim().parse::<f32>().ok()?.clamp(0.0, 1.0);
+        let p: Vec<&str> = inner.split(',').collect();
+        if p.len() == 3 {
+            let a = parse_color_expr(p[0], defs, depth + 1)?;
+            let b = parse_color_expr(p[1], defs, depth + 1)?;
+            let t = p[2].trim().parse::<f32>().ok()?.clamp(0.0, 1.0);
             return Some(mix_rgb(a, b, t));
         }
     }
@@ -234,18 +244,16 @@ fn parse_color_expr(val: &str, defs: &HashMap<String, String>, depth: u8) -> Opt
 
 fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
     match hex.len() {
-        3 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            Some((r, g, b))
-        }
-        6 | 8 => {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some((r, g, b))
-        }
+        3 => Some((
+            u8::from_str_radix(&hex[0..1], 16).ok()? * 17,
+            u8::from_str_radix(&hex[1..2], 16).ok()? * 17,
+            u8::from_str_radix(&hex[2..3], 16).ok()? * 17,
+        )),
+        6 | 8 => Some((
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+        )),
         _ => None,
     }
 }

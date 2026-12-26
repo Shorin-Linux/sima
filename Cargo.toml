@@ -5,29 +5,14 @@ edition = "2024"
 description = "Ultra-lightweight, Wayland-native screenshot & image annotator"
 
 [dependencies]
-winit = { version = "0.30", default-features = false, features = [
-    "wayland",
-    "wayland-dlopen",
-    "wayland-csd-adwaita",
-    "rwh_06",
-] }
-softbuffer = { version = "0.4", default-features = false, features = [
-    "wayland",
-    "wayland-dlopen",
-] }
-tiny-skia = "0.11"
-image = { version = "0.25", default-features = false, features = [
-    "png",
-    "jpeg",
-    "webp",
-    "bmp",
-    "pnm",
-] }
-ab_glyph = "0.2"
-memmap2 = "0.9"
+libc = "0.2"
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true
