@@ -498,6 +498,7 @@ impl App {
             }
             UiAction::Undo => self.do_undo(ww, wh),
             UiAction::Redo => self.do_redo(ww, wh),
+            UiAction::ResetView => self.reset_view(ww, wh),
         }
     }
 

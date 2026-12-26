@@ -15,6 +15,7 @@ pub enum UiAction {
     ToggleFill,
     Undo,
     Redo,
+    ResetView,
 }
 
 #[derive(Clone, Debug)]
@@ -90,7 +91,7 @@ impl ToolbarLayout {
 
         // Group A: 12 tools
         let tools_w = 12.0 * btn + 11.0 * gap;
-        // Group B: 7 colors + divider + size slider + fill + divider + undo/redo
+        // Group B: 7 colors + divider + size slider + fill + divider + undo/redo/reset
         let colors_w = 7.0 * sw_w + 6.0 * 2.0;
         let group_b_w = colors_w
             + (div_gap * 2.0 + 1.0)
@@ -98,7 +99,7 @@ impl ToolbarLayout {
             + gap
             + btn
             + (div_gap * 2.0 + 1.0)
-            + (btn * 2.0 + gap);
+            + (btn * 3.0 + gap * 2.0);
 
         let single_row_w = pad_x * 2.0 + tools_w + (div_gap * 2.0 + 1.0) + group_b_w;
         let two_row = single_row_w + 24.0 > win_w;
@@ -207,6 +208,8 @@ impl ToolbarLayout {
         items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Undo, tip: "撤销 (Ctrl+Z)", enabled: can_undo });
         cx += btn + gap;
         items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Redo, tip: "重做 (Ctrl+Shift+Z)", enabled: can_redo });
+        cx += btn + gap;
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::ResetView, tip: "重置视图 (0)", enabled: true });
     }
 
     pub fn hit(&self, px: f64, py: f64) -> Option<&HitBox> {
@@ -530,6 +533,33 @@ fn draw_icon(cr: &Context, action: UiAction, cx: f64, cy: f64, fg: Rgba, canvas:
             cr.move_to(cx + 6.5, cy - 2.0);
             cr.line_to(cx + 2.4, cy + 2.0);
             cr.stroke();
+        }
+        UiAction::ResetView => {
+            // Crisp 4-corner fit-to-view frame + center dot
+            cr.set_line_width(2.0);
+            let o = 7.2;
+            let arm = 4.2;
+            // Top-left
+            cr.move_to(cx - o, cy - o + arm);
+            cr.line_to(cx - o, cy - o);
+            cr.line_to(cx - o + arm, cy - o);
+            // Top-right
+            cr.move_to(cx + o - arm, cy - o);
+            cr.line_to(cx + o, cy - o);
+            cr.line_to(cx + o, cy - o + arm);
+            // Bottom-left
+            cr.move_to(cx - o, cy + o - arm);
+            cr.line_to(cx - o, cy + o);
+            cr.line_to(cx - o + arm, cy + o);
+            // Bottom-right
+            cr.move_to(cx + o - arm, cy + o);
+            cr.line_to(cx + o, cy + o);
+            cr.line_to(cx + o, cy + o - arm);
+            cr.stroke();
+
+            cr.new_path();
+            cr.arc(cx, cy, 2.0, 0.0, std::f64::consts::TAU);
+            cr.fill();
         }
         UiAction::Color(_) | UiAction::SizeSlider => {}
     }
