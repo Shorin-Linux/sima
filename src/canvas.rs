@@ -789,6 +789,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hit_cache_tracks_moves_undo_redo_and_deletion() {
+        let mut canvas = Canvas::new(Surface::new(300, 180).unwrap(), Tool::Select);
+        let p = Pt::new(20., 20.);
+        canvas.active = Some(Annotation::Text {
+            pos: p, text: "abc".into(), color: PRESET_COLORS[0], size: 15., with_bg: false,
+        });
+        canvas.commit_active();
+        assert_eq!(canvas.hit_test(p, "Sans"), Some(0));
+        canvas.push_undo();
+        Rc::make_mut(&mut canvas.annotations[0]).translate(150., 0.);
+        assert_eq!(canvas.hit_test(p, "Sans"), None);
+        assert!(canvas.undo());
+        assert_eq!(canvas.hit_test(p, "Sans"), Some(0));
+        assert!(canvas.redo());
+        assert_eq!(canvas.hit_test(p, "Sans"), None);
+        Rc::make_mut(&mut canvas.annotations[0]).translate(-150., 0.);
+        assert_eq!(canvas.hit_test(p, "Sans"), Some(0));
+        assert_eq!(canvas.hit_test(p, "Serif"), Some(0));
+        canvas.selected = Some(0);
+        assert!(canvas.delete_selected());
+        assert_eq!(canvas.hit_test(p, "Serif"), None);
+    }
+
+    #[test]
     fn drag_preview_restores_previous_pixels_without_changing_source() {
         let mut src = Surface::new(320, 180).unwrap();
         for (i, b) in src.data_mut().iter_mut().enumerate() {

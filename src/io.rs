@@ -354,6 +354,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closing_dialog_reaps_its_child() {
+        let child = Command::new("sleep").arg("30").stdout(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let mut dialog = SaveDialog::from_child(child).unwrap();
+        assert!(dialog.poll().unwrap().is_pending());
+        drop(dialog);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[test]
+    fn chooser_distinguishes_completion_and_cancel() {
+        for (cmd, expected) in [("printf result", Some(PathBuf::from("result.png"))), ("exit 1", None)] {
+            let child = Command::new("sh").args(["-c", cmd]).stdout(Stdio::piped()).spawn().unwrap();
+            let mut dialog = SaveDialog::from_child(child).unwrap();
+            dialog.child.wait().unwrap();
+            assert_eq!(dialog.poll().unwrap(), Poll::Ready(expected));
+        }
+    }
+
+    #[test]
     fn saved_state_roundtrip() {
         let st = SavedState {
             color: Some(Rgba::rgb(250, 114, 152)),

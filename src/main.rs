@@ -1448,6 +1448,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn moving_top_layer_matches_full_render_with_clipping_and_coalesced_motion() {
+        let mut base = Surface::new(160, 120).unwrap();
+        for (i, byte) in base.data_mut().iter_mut().enumerate() {
+            *byte = if i % 4 == 3 { 255 } else { (i * 57) as u8 };
+        }
+        base.mark_dirty();
+        let mut app = App::new(Config::default(), base, String::new());
+        app.canvas.crop = canvas::CropRect { x: 12, y: 9, w: 130, h: 91 };
+        let start = Pt::new(30., 28.);
+        let end = Pt::new(80., 64.);
+        app.canvas.annotations.push(Rc::new(Annotation::Mosaic { start, end, block: 4 }));
+        app.canvas.annotations.push(Rc::new(Annotation::Rect {
+            start, end, color: PRESET_COLORS[0], width: 6., filled: true,
+        }));
+        app.canvas.selected = Some(1);
+        app.dragging_ann = Some((1, start));
+        app.left_down = true;
+        for x in [75., 60., -10., -160., 17.] {
+            app.on_left_drag(x - 1., 25.);
+            app.on_left_drag(x, 25.);
+            app.prepare_drag();
+            assert!(app.drag_patch.is_some());
+            let expected = app.canvas.render_cropped(&app.theme.font_family);
+            assert!(app.cached_cropped.as_ref().unwrap().data() == expected.data());
+        }
+        app.on_left_release(800., 600.);
+        assert!(app.drag_patch.is_none());
+        app.do_undo(800., 600.);
+        assert!(app.cached_cropped.is_none());
+    }
+
+    #[test]
     fn toolbar_cache_tracks_resize_and_history() {
         let mut app = App::new(Config::default(), Surface::new(64, 64).unwrap(), String::new());
         let first = app.toolbar(800., 600.);
