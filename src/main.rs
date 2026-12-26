@@ -14,7 +14,10 @@ use canvas::{Annotation, Canvas, PRESET_COLORS, Pt, Tool, draw_annotation, snap_
 use cli::{Config, ParseResult, parse_args, resolve_output_path};
 use ffi::{Context, Surface};
 use theme::{Rgba, Theme};
-use ui::{ContextMenu, MenuAction, ToolbarLayout, UiAction, draw_context_menu, draw_toast, draw_toolbar};
+use ui::{
+    ContextMenu, MAX_FONT, MAX_STROKE, MIN_FONT, MIN_STROKE, MenuAction, ToolbarLayout, UiAction,
+    draw_context_menu, draw_toast, draw_toolbar, slider_track_span, t_to_size,
+};
 use wayland::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorShape, WaylandWindow, WlEvent};
 
 // Standard XKB keysyms
@@ -25,11 +28,6 @@ const XK_ESCAPE: u32 = 0xff1b;
 const XK_DELETE: u32 = 0xffff;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_SPACE: u32 = 0x0020;
-
-const MIN_STROKE: f64 = 1.0;
-const MAX_STROKE: f64 = 48.0;
-const MIN_FONT: f64 = 12.0;
-const MAX_FONT: f64 = 96.0;
 
 struct View {
     zoom: f64,
@@ -111,6 +109,9 @@ struct App {
     pan_last: (f64, f64),
     space_down: bool,
     shift_down: bool,
+    dragging_slider: bool,
+    last_hover_action: Option<UiAction>,
+    last_menu_hover: Option<MenuAction>,
     dragging_ann: Option<(usize, Pt)>,
     drag_start_base: Option<Pt>,
 
@@ -144,6 +145,9 @@ impl App {
             pan_last: (0.0, 0.0),
             space_down: false,
             shift_down: false,
+            dragging_slider: false,
+            last_hover_action: None,
+            last_menu_hover: None,
             dragging_ann: None,
             drag_start_base: None,
             saved_path: None,
@@ -212,30 +216,71 @@ impl App {
         self.dirty = true;
     }
 
-    fn cycle_size(&mut self) {
-        if self.canvas.tool == Tool::Text {
-            let presets = [16.0, 22.0, 28.0, 36.0, 48.0];
-            let next = presets
-                .iter()
-                .copied()
-                .find(|&p| p > self.canvas.font_size + 0.5)
-                .unwrap_or(presets[0]);
-            self.canvas.font_size = next;
-            if let Some(te) = self.text_edit.as_mut() {
-                te.size = next;
+    fn update_slider_from_x(&mut self, px: f64, ww: f64, wh: f64) {
+        let tb = self.toolbar(ww, wh);
+        let Some(it) = tb.slider_item() else { return };
+        let (x0, x1) = slider_track_span(it);
+        let t = ((px - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let is_text = self.canvas.tool == Tool::Text;
+        let val = t_to_size(t, is_text);
+        if is_text {
+            if (self.canvas.font_size - val).abs() > 0.1 {
+                self.canvas.font_size = val;
+                if let Some(te) = self.text_edit.as_mut() {
+                    te.size = val;
+                }
+                self.show_toast(format!("字号 {}px", val as u32));
             }
-            self.show_toast(format!("字号 {}px", next as u32));
         } else {
-            let presets = [2.0, 4.0, 8.0, 14.0, 24.0];
-            let next = presets
-                .iter()
-                .copied()
-                .find(|&p| p > self.canvas.stroke_width + 0.5)
-                .unwrap_or(presets[0]);
-            self.canvas.stroke_width = next;
-            self.show_toast(format!("画笔粗细 {}px", next as u32));
+            if (self.canvas.stroke_width - val).abs() > 0.1 {
+                self.canvas.stroke_width = val;
+                self.show_toast(format!("画笔粗细 {}px", val as u32));
+            }
         }
         self.dirty = true;
+    }
+
+    fn update_hover_dirty(&mut self, x: f64, y: f64, ww: f64, wh: f64) {
+        if let Some(menu) = self.context_menu.as_ref() {
+            let next = menu.hit(x, y).map(|it| it.action);
+            if next != self.last_menu_hover {
+                self.last_menu_hover = next;
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.last_menu_hover.take().is_some() {
+            self.dirty = true;
+        }
+        let next = if self.show_toolbar {
+            self.toolbar(ww, wh).hit(x, y).map(|it| it.action)
+        } else {
+            None
+        };
+        if next != self.last_hover_action {
+            self.last_hover_action = next;
+            self.dirty = true;
+        }
+    }
+
+    fn do_undo(&mut self, ww: f64, wh: f64) {
+        let old_crop = self.canvas.crop;
+        if self.canvas.undo() {
+            self.invalidate_cache();
+            if self.canvas.crop != old_crop {
+                self.reset_view(ww, wh);
+            }
+        }
+    }
+
+    fn do_redo(&mut self, ww: f64, wh: f64) {
+        let old_crop = self.canvas.crop;
+        if self.canvas.redo() {
+            self.invalidate_cache();
+            if self.canvas.crop != old_crop {
+                self.reset_view(ww, wh);
+            }
+        }
     }
 
     fn commit_text_edit(&mut self, win: &mut WaylandWindow) {
@@ -382,7 +427,7 @@ impl App {
     }
 
     fn compute_cursor(&self, win_w: f64, win_h: f64) -> CursorShape {
-        if self.panning {
+        if self.panning || self.dragging_slider {
             return CursorShape::Grabbing;
         }
         if self.space_down {
@@ -423,6 +468,7 @@ impl App {
     }
 
     fn handle_toolbar_action(&mut self, action: UiAction, win: &mut WaylandWindow) {
+        let (ww, wh) = (win.width() as f64, win.height() as f64);
         match action {
             UiAction::Tool(t) => self.set_tool(t, win),
             UiAction::Color(idx) => {
@@ -434,9 +480,7 @@ impl App {
                     self.dirty = true;
                 }
             }
-            UiAction::SizeDown => self.adjust_size(-1.0),
-            UiAction::SizeBadge => self.cycle_size(),
-            UiAction::SizeUp => self.adjust_size(1.0),
+            UiAction::SizeSlider => {}
             UiAction::ToggleFill => {
                 self.canvas.filled = !self.canvas.filled;
                 if let Some(te) = self.text_edit.as_mut() {
@@ -445,16 +489,8 @@ impl App {
                 self.show_toast(if self.canvas.filled { "填充 / 底框：开" } else { "填充 / 底框：关" });
                 self.dirty = true;
             }
-            UiAction::Undo => {
-                if self.canvas.undo() {
-                    self.invalidate_cache();
-                }
-            }
-            UiAction::Redo => {
-                if self.canvas.redo() {
-                    self.invalidate_cache();
-                }
-            }
+            UiAction::Undo => self.do_undo(ww, wh),
+            UiAction::Redo => self.do_redo(ww, wh),
         }
     }
 
@@ -464,16 +500,8 @@ impl App {
             MenuAction::Copy => self.do_copy(win),
             MenuAction::Save => self.trigger_save(false, win),
             MenuAction::SaveAs => self.trigger_save(true, win),
-            MenuAction::Undo => {
-                if self.canvas.undo() {
-                    self.invalidate_cache();
-                }
-            }
-            MenuAction::Redo => {
-                if self.canvas.redo() {
-                    self.invalidate_cache();
-                }
-            }
+            MenuAction::Undo => self.do_undo(ww, wh),
+            MenuAction::Redo => self.do_redo(ww, wh),
             MenuAction::ToggleToolbar => {
                 self.show_toolbar = !self.show_toolbar;
                 self.dirty = true;
@@ -501,11 +529,13 @@ impl App {
             }
             WlEvent::PointerEnter { x, y } => {
                 self.pointer = Some((x, y));
-                self.dirty = true;
+                self.update_hover_dirty(x, y, ww, wh);
             }
             WlEvent::PointerLeave => {
                 self.pointer = None;
-                self.dirty = true;
+                if self.last_hover_action.take().is_some() || self.last_menu_hover.take().is_some() {
+                    self.dirty = true;
+                }
             }
             WlEvent::PointerMotion { x, y } => {
                 self.pointer = Some((x, y));
@@ -516,14 +546,18 @@ impl App {
                     self.dirty = true;
                     return;
                 }
+                if self.dragging_slider {
+                    self.update_slider_from_x(x, ww, wh);
+                    return;
+                }
                 if self.context_menu.is_some() {
-                    self.dirty = true;
+                    self.update_hover_dirty(x, y, ww, wh);
                     return;
                 }
                 if self.left_down {
                     self.on_left_drag(x, y);
-                } else if self.show_toolbar && self.toolbar(ww, wh).in_bar(x, y) {
-                    self.dirty = true;
+                } else {
+                    self.update_hover_dirty(x, y, ww, wh);
                 }
             }
             WlEvent::PointerButton { button, pressed } => {
@@ -578,7 +612,7 @@ impl App {
                 if self.show_toolbar {
                     let tb = self.toolbar(ww, wh);
                     if let Some(it) = tb.hit(px, py)
-                        && matches!(it.action, UiAction::SizeDown | UiAction::SizeBadge | UiAction::SizeUp)
+                        && it.action == UiAction::SizeSlider
                     {
                         self.adjust_size(step);
                         return;
@@ -649,7 +683,10 @@ impl App {
         if self.show_toolbar {
             let tb = self.toolbar(ww, wh);
             if let Some(it) = tb.hit(px, py) {
-                if it.enabled {
+                if it.action == UiAction::SizeSlider {
+                    self.dragging_slider = true;
+                    self.update_slider_from_x(px, ww, wh);
+                } else if it.enabled {
                     self.handle_toolbar_action(it.action, win);
                 }
                 return;
@@ -832,6 +869,10 @@ impl App {
     }
 
     fn on_left_release(&mut self, ww: f64, wh: f64) {
+        if self.dragging_slider {
+            self.dragging_slider = false;
+            self.dirty = true;
+        }
         if self.panning {
             self.panning = false;
             self.dirty = true;
@@ -921,17 +962,13 @@ impl App {
                 0x0073 | 0x0053 => self.trigger_save(shift, win),              // Ctrl+S / Ctrl+Shift+S
                 0x007a | 0x005a => {                                           // Ctrl+Z / Ctrl+Shift+Z
                     if shift {
-                        if self.canvas.redo() {
-                            self.invalidate_cache();
-                        }
-                    } else if self.canvas.undo() {
-                        self.invalidate_cache();
+                        self.do_redo(ww, wh);
+                    } else {
+                        self.do_undo(ww, wh);
                     }
                 }
                 0x0079 | 0x0059 => {                                           // Ctrl+Y
-                    if self.canvas.redo() {
-                        self.invalidate_cache();
-                    }
+                    self.do_redo(ww, wh);
                 }
                 0x0071 | 0x0051 => self.should_exit = true,                    // Ctrl+Q
                 _ => {}
@@ -1131,7 +1168,7 @@ impl App {
         if self.show_toolbar {
             let layout = self.toolbar(win_w, win_h);
             let hover = if self.context_menu.is_some() { None } else { self.pointer };
-            draw_toolbar(cr, &layout, &self.canvas, &self.theme, hover, win_w);
+            draw_toolbar(cr, &layout, &self.canvas, &self.theme, hover, self.dragging_slider, win_w);
         }
 
         // Right-click context menu
@@ -1174,8 +1211,8 @@ fn main() {
     };
 
     let (iw, ih) = (base.width(), base.height());
-    let init_w = (iw + 64).clamp(640, 1400);
-    let init_h = (ih + 120).clamp(440, 920);
+    let init_w = (iw + 80).clamp(720, 1440);
+    let init_h = (ih + 140).clamp(500, 940);
     let title = format!("sima — {source_name} ({iw}×{ih})");
 
     let mut win = match WaylandWindow::connect(
@@ -1216,6 +1253,9 @@ fn main() {
         if app.save_dialog_rx.is_some() {
             timeout_ms = timeout_ms.min(80);
         }
+        if app.dirty && !win.can_present() {
+            timeout_ms = timeout_ms.min(8);
+        }
 
         let events = match win.poll_events(timeout_ms) {
             Ok(ev) => ev,
@@ -1247,7 +1287,7 @@ fn main() {
         win.set_cursor(cursor);
 
         // Update window title if crop changed
-        if app.dirty {
+        if app.dirty && win.can_present() {
             let (cw, ch) = app.canvas.img_size();
             win.set_title(&format!("sima — {} ({cw}×{ch})", app.title_base));
             if let Err(e) = win.present(|cr, w, h| app.render(cr, w, h)) {

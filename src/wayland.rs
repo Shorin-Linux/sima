@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::{
@@ -127,7 +127,7 @@ impl ShmSlot {
             width as i32,
             height as i32,
             stride as i32,
-            wl_shm::Format::Argb8888,
+            wl_shm::Format::Xrgb8888,
             qh,
             busy.clone(),
         );
@@ -213,6 +213,7 @@ pub struct WlState {
     pub width: u32,
     pub height: u32,
     pub scale: i32,
+    pub frame_pending: bool,
     events: Vec<WlEvent>,
 }
 
@@ -239,6 +240,7 @@ impl WlState {
             width: init_w,
             height: init_h,
             scale: 1,
+            frame_pending: false,
             events: Vec::with_capacity(16),
         }
     }
@@ -249,7 +251,7 @@ pub struct WaylandWindow {
     queue: EventQueue<WlState>,
     qh: QueueHandle<WlState>,
     state: WlState,
-    slots: [Option<ShmSlot>; 2],
+    slots: [Option<ShmSlot>; 3],
 }
 
 impl WaylandWindow {
@@ -290,7 +292,7 @@ impl WaylandWindow {
         let toplevel = xdg_surf.get_toplevel(&qh, ());
         toplevel.set_title(title.to_string());
         toplevel.set_app_id(app_id.to_string());
-        toplevel.set_min_size(360, 260);
+        toplevel.set_min_size(420, 300);
         if fullscreen {
             toplevel.set_fullscreen(None);
         }
@@ -338,7 +340,7 @@ impl WaylandWindow {
             queue,
             qh,
             state,
-            slots: [None, None],
+            slots: [None, None, None],
         })
     }
 
@@ -348,6 +350,10 @@ impl WaylandWindow {
 
     pub fn height(&self) -> u32 {
         self.state.height
+    }
+
+    pub fn can_present(&self) -> bool {
+        !self.state.frame_pending
     }
 
 
@@ -419,18 +425,14 @@ impl WaylandWindow {
 
         let shm = self.state.shm.as_ref().ok_or("缺少 wl_shm")?;
 
-        let idx = if self.slots[0]
-            .as_ref()
-            .is_none_or(|s| !s.busy.load(Ordering::Acquire))
+        // Never overwrite a buffer still held by the compositor.
+        let idx = match self
+            .slots
+            .iter()
+            .position(|slot| slot.as_ref().is_none_or(|s| !s.busy.load(Ordering::Acquire)))
         {
-            0
-        } else if self.slots[1]
-            .as_ref()
-            .is_none_or(|s| !s.busy.load(Ordering::Acquire))
-        {
-            1
-        } else {
-            0
+            Some(i) => i,
+            None => return Ok(()),
         };
 
         let needs_alloc = self.slots[idx]
@@ -464,6 +466,8 @@ impl WaylandWindow {
         } else {
             surface.damage(0, 0, logical_w as i32, logical_h as i32);
         }
+        let _cb = surface.frame(&self.qh, ());
+        self.state.frame_pending = true;
         surface.commit();
         let _ = self.conn.flush();
         Ok(())
@@ -597,6 +601,21 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for WlState {
     ) {
         if let wl_buffer::Event::Release = event {
             busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.frame_pending = false;
         }
     }
 }

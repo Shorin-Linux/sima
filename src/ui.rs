@@ -2,13 +2,16 @@ use crate::canvas::{Canvas, PRESET_COLORS, Tool};
 use crate::ffi::Context;
 use crate::theme::{Rgba, Theme};
 
+pub const MIN_STROKE: f64 = 1.0;
+pub const MAX_STROKE: f64 = 48.0;
+pub const MIN_FONT: f64 = 12.0;
+pub const MAX_FONT: f64 = 96.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
     Tool(Tool),
     Color(usize),
-    SizeDown,
-    SizeBadge,
-    SizeUp,
+    SizeSlider,
     ToggleFill,
     Undo,
     Redo,
@@ -43,34 +46,64 @@ pub struct ToolbarLayout {
     pub h_divider: Option<(f64, f64, f64)>,
 }
 
+/// Horizontal track span inside the SizeSlider HitBox: `(track_x0, track_x1)`.
+pub fn slider_track_span(it: &HitBox) -> (f64, f64) {
+    let x0 = it.x + 8.0;
+    let x1 = it.x + it.w - 44.0;
+    (x0, x1.max(x0 + 24.0))
+}
+
+/// Convert current stroke/font size to normalized `[0.0, 1.0]` slider ratio (quadratic curve for fine control).
+pub fn size_to_t(canvas: &Canvas) -> f64 {
+    if canvas.tool == Tool::Text {
+        ((canvas.font_size - MIN_FONT) / (MAX_FONT - MIN_FONT))
+            .clamp(0.0, 1.0)
+            .sqrt()
+    } else {
+        ((canvas.stroke_width - MIN_STROKE) / (MAX_STROKE - MIN_STROKE))
+            .clamp(0.0, 1.0)
+            .sqrt()
+    }
+}
+
+/// Convert normalized `[0.0, 1.0]` slider ratio back to stroke or font size.
+pub fn t_to_size(t: f64, is_text: bool) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if is_text {
+        (MIN_FONT + (MAX_FONT - MIN_FONT) * t * t).round().clamp(MIN_FONT, MAX_FONT)
+    } else {
+        (MIN_STROKE + (MAX_STROKE - MIN_STROKE) * t * t).round().clamp(MIN_STROKE, MAX_STROKE)
+    }
+}
+
 impl ToolbarLayout {
     /// Responsive floating toolbar: single row on wide windows, automatically wraps into 2 centered rows on narrow windows so nothing is ever clipped.
     pub fn build(win_w: f64, win_h: f64, can_undo: bool, can_redo: bool) -> Self {
-        let btn = 30.0;
-        let gap = 2.0;
-        let pad_x = 8.0;
-        let pad_y = 6.0;
+        let btn = 38.0;
+        let gap = 3.0;
+        let pad_x = 12.0;
+        let pad_y = 8.0;
         let row_h = btn;
-        let div_gap = 6.0;
-        let sw_w = 20.0;
+        let div_gap = 8.0;
+        let sw_w = 26.0;
+        let slider_w = 136.0;
 
-        // Calculate Group A (12 tools) width
+        // Group A: 12 tools
         let tools_w = 12.0 * btn + 11.0 * gap;
-        // Calculate Group B (7 colors + size [- 4px +] + fill + undo/redo) width
+        // Group B: 7 colors + divider + size slider + fill + divider + undo/redo
         let colors_w = 7.0 * sw_w + 6.0 * 2.0;
-        let size_w = 22.0 + 36.0 + 22.0; // '-' + '4px' + '+'
         let group_b_w = colors_w
             + (div_gap * 2.0 + 1.0)
-            + size_w
+            + slider_w
             + gap
             + btn
             + (div_gap * 2.0 + 1.0)
             + (btn * 2.0 + gap);
 
         let single_row_w = pad_x * 2.0 + tools_w + (div_gap * 2.0 + 1.0) + group_b_w;
-        let two_row = single_row_w + 20.0 > win_w;
+        let two_row = single_row_w + 24.0 > win_w;
 
-        let mut items = Vec::with_capacity(28);
+        let mut items = Vec::with_capacity(24);
         let mut v_dividers = Vec::new();
 
         let (bar_w, bar_h, h_divider) = if !two_row {
@@ -82,13 +115,13 @@ impl ToolbarLayout {
             }
             cx -= gap;
             cx += div_gap;
-            v_dividers.push((cx, pad_y + 5.0, pad_y + row_h - 5.0));
+            v_dividers.push((cx, pad_y + 6.0, pad_y + row_h - 6.0));
             cx += 1.0 + div_gap;
-            Self::push_group_b(&mut items, &mut v_dividers, cx, pad_y, btn, gap, sw_w, div_gap, can_undo, can_redo);
+            Self::push_group_b(&mut items, &mut v_dividers, cx, pad_y, btn, gap, sw_w, slider_w, div_gap, can_undo, can_redo);
             (single_row_w, bh, None)
         } else {
             let bw = tools_w.max(group_b_w) + pad_x * 2.0;
-            let row_gap = 8.0;
+            let row_gap = 10.0;
             let bh = pad_y * 2.0 + row_h * 2.0 + row_gap;
             // Row 1 (centered tools)
             let mut cx1 = (bw - tools_w) * 0.5;
@@ -96,16 +129,16 @@ impl ToolbarLayout {
                 items.push(HitBox { x: cx1, y: pad_y, w: btn, h: btn, action: UiAction::Tool(t), tip: t.label(), enabled: true });
                 cx1 += btn + gap;
             }
-            // Row 2 (centered colors + size + actions)
+            // Row 2 (centered colors + slider + fill + undo/redo)
             let y2 = pad_y + row_h + row_gap;
             let cx2 = (bw - group_b_w) * 0.5;
-            Self::push_group_b(&mut items, &mut v_dividers, cx2, y2, btn, gap, sw_w, div_gap, can_undo, can_redo);
+            Self::push_group_b(&mut items, &mut v_dividers, cx2, y2, btn, gap, sw_w, slider_w, div_gap, can_undo, can_redo);
             let hy = pad_y + row_h + row_gap * 0.5;
             (bw, bh, Some((pad_x + 4.0, bw - pad_x - 4.0, hy)))
         };
 
         let bar_x = ((win_w - bar_w) * 0.5).max(8.0);
-        let bar_y = (win_h - bar_h - 14.0).max(8.0);
+        let bar_y = (win_h - bar_h - 16.0).max(8.0);
 
         for it in &mut items {
             it.x += bar_x;
@@ -138,6 +171,7 @@ impl ToolbarLayout {
         btn: f64,
         gap: f64,
         sw_w: f64,
+        slider_w: f64,
         div_gap: f64,
         can_undo: bool,
         can_redo: bool,
@@ -149,22 +183,25 @@ impl ToolbarLayout {
         cx -= 2.0;
 
         cx += div_gap;
-        v_dividers.push((cx, y + 5.0, y + btn - 5.0));
+        v_dividers.push((cx, y + 6.0, y + btn - 6.0));
         cx += 1.0 + div_gap;
 
-        // Explicit `-  4px  +` size adjuster (click or wheel!)
-        items.push(HitBox { x: cx, y, w: 22.0, h: btn, action: UiAction::SizeDown, tip: "减小粗细 / 字号 ([)", enabled: true });
-        cx += 22.0;
-        items.push(HitBox { x: cx, y, w: 36.0, h: btn, action: UiAction::SizeBadge, tip: "滚轮或点击切换粗细 / 字号", enabled: true });
-        cx += 36.0;
-        items.push(HitBox { x: cx, y, w: 22.0, h: btn, action: UiAction::SizeUp, tip: "增大粗细 / 字号 (])", enabled: true });
-        cx += 22.0 + gap;
+        items.push(HitBox {
+            x: cx,
+            y,
+            w: slider_w,
+            h: btn,
+            action: UiAction::SizeSlider,
+            tip: "拖动或滚轮调节粗细 / 字号 ([ / ])",
+            enabled: true,
+        });
+        cx += slider_w + gap;
 
         items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::ToggleFill, tip: "填充 / 文字底框 (F)", enabled: true });
         cx += btn;
 
         cx += div_gap;
-        v_dividers.push((cx, y + 5.0, y + btn - 5.0));
+        v_dividers.push((cx, y + 6.0, y + btn - 6.0));
         cx += 1.0 + div_gap;
 
         items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Undo, tip: "撤销 (Ctrl+Z)", enabled: can_undo });
@@ -174,6 +211,10 @@ impl ToolbarLayout {
 
     pub fn hit(&self, px: f64, py: f64) -> Option<&HitBox> {
         self.items.iter().find(|it| it.contains(px, py))
+    }
+
+    pub fn slider_item(&self) -> Option<&HitBox> {
+        self.items.iter().find(|it| it.action == UiAction::SizeSlider)
     }
 
     pub fn in_bar(&self, px: f64, py: f64) -> bool {
@@ -187,19 +228,20 @@ pub fn draw_toolbar(
     canvas: &Canvas,
     theme: &Theme,
     hover: Option<(f64, f64)>,
+    dragging_slider: bool,
     win_w: f64,
 ) {
     // Drop shadow + surface + 1px border
     cr.fill_rounded_rect(
         layout.bar_x - 2.0,
-        layout.bar_y + 3.0,
+        layout.bar_y + 4.0,
         layout.bar_w + 4.0,
         layout.bar_h + 2.0,
-        14.0,
-        Rgba(0, 0, 0, if theme.dark { 90 } else { 36 }),
+        16.0,
+        Rgba(0, 0, 0, if theme.dark { 96 } else { 38 }),
     );
-    cr.fill_rounded_rect(layout.bar_x, layout.bar_y, layout.bar_w, layout.bar_h, 12.0, theme.surface);
-    cr.stroke_rounded_rect(layout.bar_x + 0.5, layout.bar_y + 0.5, layout.bar_w - 1.0, layout.bar_h - 1.0, 12.0, 1.0, theme.border);
+    cr.fill_rounded_rect(layout.bar_x, layout.bar_y, layout.bar_w, layout.bar_h, 14.0, theme.surface);
+    cr.stroke_rounded_rect(layout.bar_x + 0.5, layout.bar_y + 0.5, layout.bar_w - 1.0, layout.bar_h - 1.0, 14.0, 1.0, theme.border);
 
     // Dividers
     cr.set_color(theme.border);
@@ -231,39 +273,77 @@ pub fn draw_toolbar(
                 let selected = canvas.color == c;
                 let (cx, cy) = (it.x + it.w * 0.5, it.y + it.h * 0.5);
                 if selected {
-                    cr.arc(cx, cy, 8.8, 0.0, std::f64::consts::TAU);
+                    cr.arc(cx, cy, 10.8, 0.0, std::f64::consts::TAU);
                     cr.set_color(theme.accent);
-                    cr.set_line_width(1.8);
+                    cr.set_line_width(2.0);
                     cr.stroke();
                 } else if is_hover {
-                    cr.arc(cx, cy, 8.2, 0.0, std::f64::consts::TAU);
+                    cr.arc(cx, cy, 10.2, 0.0, std::f64::consts::TAU);
                     cr.set_color(theme.text_dim);
-                    cr.set_line_width(1.2);
+                    cr.set_line_width(1.4);
                     cr.stroke();
                 }
-                cr.arc(cx, cy, 6.2, 0.0, std::f64::consts::TAU);
+                cr.arc(cx, cy, 7.8, 0.0, std::f64::consts::TAU);
                 cr.set_color(c);
                 cr.fill_preserve();
-                cr.set_color(Rgba(128, 128, 128, 90));
+                cr.set_color(Rgba(128, 128, 128, 95));
                 cr.set_line_width(1.0);
                 cr.stroke();
             }
-            UiAction::SizeBadge => {
-                if is_hover {
-                    cr.fill_rounded_rect(it.x, it.y + 3.0, it.w, it.h - 6.0, 6.0, theme.hover);
+            UiAction::SizeSlider => {
+                let (x0, x1) = slider_track_span(it);
+                let cy = it.y + it.h * 0.5;
+                let track_w = x1 - x0;
+                let track_h = 5.0;
+                let t = size_to_t(canvas);
+                let thumb_x = x0 + track_w * t;
+
+                // Track background
+                let track_bg = if theme.dark {
+                    Rgba(255, 255, 255, 42)
+                } else {
+                    Rgba(0, 0, 0, 34)
+                };
+                cr.fill_rounded_rect(x0, cy - track_h * 0.5, track_w, track_h, track_h * 0.5, track_bg);
+
+                // Filled active track
+                let fill_w = (thumb_x - x0).max(track_h);
+                cr.fill_rounded_rect(x0, cy - track_h * 0.5, fill_w, track_h, track_h * 0.5, theme.accent);
+
+                // Thumb
+                let thumb_r = if dragging_slider || is_hover { 8.0 } else { 7.0 };
+                if dragging_slider || is_hover {
+                    cr.arc(thumb_x, cy, thumb_r + 3.0, 0.0, std::f64::consts::TAU);
+                    cr.set_color(theme.accent.with_alpha(55));
+                    cr.fill();
                 }
+                cr.arc(thumb_x, cy, thumb_r, 0.0, std::f64::consts::TAU);
+                cr.set_color(Rgba::rgb(250, 251, 255));
+                cr.fill_preserve();
+                cr.set_color(theme.accent);
+                cr.set_line_width(2.0);
+                cr.stroke();
+
+                // Live value label on the right
                 let val = if canvas.tool == Tool::Text {
                     canvas.font_size.round() as u32
                 } else {
                     canvas.stroke_width.round() as u32
                 };
-                cr.draw_text_centered(&format!("{val}px"), it.x + it.w * 0.5, it.y + it.h * 0.5, &theme.font_family, 11.5, theme.text);
+                cr.draw_text_centered(
+                    &format!("{val}px"),
+                    x1 + 24.0,
+                    cy,
+                    &theme.font_family,
+                    13.0,
+                    theme.text,
+                );
             }
             _ => {
                 if is_active {
-                    cr.fill_rounded_rect(it.x, it.y, it.w, it.h, 7.0, theme.active_bg);
+                    cr.fill_rounded_rect(it.x, it.y, it.w, it.h, 8.0, theme.active_bg);
                 } else if is_hover && it.enabled {
-                    cr.fill_rounded_rect(it.x, it.y, it.w, it.h, 7.0, theme.hover);
+                    cr.fill_rounded_rect(it.x, it.y, it.w, it.h, 8.0, theme.hover);
                 }
 
                 let fg = if !it.enabled {
@@ -279,28 +359,30 @@ pub fn draw_toolbar(
         }
     }
 
-    if let Some(it) = hovered_item {
-        let (tw, th) = cr.measure_text(it.tip, &theme.font_family, 12.0);
-        let pw = tw + 16.0;
-        let ph = th + 8.0;
+    if !dragging_slider
+        && let Some(it) = hovered_item
+    {
+        let (tw, th) = cr.measure_text(it.tip, &theme.font_family, 13.5);
+        let pw = tw + 18.0;
+        let ph = th + 10.0;
         let px = (it.x + it.w * 0.5 - pw * 0.5).clamp(8.0, (win_w - pw - 8.0).max(8.0));
-        let py = (layout.bar_y - ph - 8.0).max(8.0);
-        cr.fill_rounded_rect(px, py, pw, ph, 7.0, theme.surface);
-        cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 7.0, 1.0, theme.border);
-        cr.draw_text(it.tip, px + 8.0, py + 4.0, &theme.font_family, 12.0, theme.text);
+        let py = (layout.bar_y - ph - 10.0).max(8.0);
+        cr.fill_rounded_rect(px, py, pw, ph, 8.0, theme.surface);
+        cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 8.0, 1.0, theme.border);
+        cr.draw_text(it.tip, px + 9.0, py + 5.0, &theme.font_family, 13.5, theme.text);
     }
 }
 
 pub fn draw_toast(cr: &Context, msg: &str, theme: &Theme, win_w: f64) {
-    let (tw, th) = cr.measure_text(msg, &theme.font_family, 12.5);
-    let pw = tw + 24.0;
-    let ph = th + 12.0;
+    let (tw, th) = cr.measure_text(msg, &theme.font_family, 14.0);
+    let pw = tw + 28.0;
+    let ph = th + 14.0;
     let px = ((win_w - pw) * 0.5).max(12.0);
-    let py = 14.0;
-    cr.fill_rounded_rect(px, py + 2.0, pw, ph, 10.0, Rgba(0, 0, 0, 65));
-    cr.fill_rounded_rect(px, py, pw, ph, 10.0, theme.surface);
-    cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 10.0, 1.0, theme.border);
-    cr.draw_text(msg, px + 12.0, py + 6.0, &theme.font_family, 12.5, theme.text);
+    let py = 16.0;
+    cr.fill_rounded_rect(px, py + 3.0, pw, ph, 11.0, Rgba(0, 0, 0, 70));
+    cr.fill_rounded_rect(px, py, pw, ph, 11.0, theme.surface);
+    cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 11.0, 1.0, theme.border);
+    cr.draw_text(msg, px + 14.0, py + 7.0, &theme.font_family, 14.0, theme.text);
 }
 
 fn draw_icon(cr: &Context, action: UiAction, cx: f64, cy: f64, fg: Rgba, canvas: &Canvas, font_family: &str) {
@@ -309,23 +391,23 @@ fn draw_icon(cr: &Context, action: UiAction, cx: f64, cy: f64, fg: Rgba, canvas:
     match action {
         UiAction::Tool(Tool::Select) => {
             cr.new_path();
-            cr.move_to(cx - 4.5, cy - 6.5);
-            cr.line_to(cx - 4.5, cy + 5.5);
-            cr.line_to(cx - 1.2, cy + 2.2);
-            cr.line_to(cx + 1.5, cy + 6.5);
-            cr.line_to(cx + 3.2, cy + 5.5);
-            cr.line_to(cx + 0.8, cy + 1.3);
-            cr.line_to(cx + 5.0, cy + 1.3);
+            cr.move_to(cx - 5.8, cy - 8.2);
+            cr.line_to(cx - 5.8, cy + 7.0);
+            cr.line_to(cx - 1.5, cy + 2.8);
+            cr.line_to(cx + 2.0, cy + 8.2);
+            cr.line_to(cx + 4.1, cy + 7.0);
+            cr.line_to(cx + 1.0, cy + 1.6);
+            cr.line_to(cx + 6.4, cy + 1.6);
             cr.close_path();
             cr.fill();
         }
         UiAction::Tool(Tool::Crop) => {
-            cr.set_line_width(1.6);
+            cr.set_line_width(2.0);
             for (x0, y0, x1, y1) in [
-                (cx - 6.5, cy - 3.5, cx + 3.5, cy - 3.5),
-                (cx + 3.5, cy - 3.5, cx + 3.5, cy + 6.5),
-                (cx - 3.5, cy - 6.5, cx - 3.5, cy + 3.5),
-                (cx - 3.5, cy + 3.5, cx + 6.5, cy + 3.5),
+                (cx - 8.2, cy - 4.4, cx + 4.4, cy - 4.4),
+                (cx + 4.4, cy - 4.4, cx + 4.4, cy + 8.2),
+                (cx - 4.4, cy - 8.2, cx - 4.4, cy + 4.4),
+                (cx - 4.4, cy + 4.4, cx + 8.2, cy + 4.4),
             ] {
                 cr.move_to(x0, y0);
                 cr.line_to(x1, y1);
@@ -333,132 +415,118 @@ fn draw_icon(cr: &Context, action: UiAction, cx: f64, cy: f64, fg: Rgba, canvas:
             cr.stroke();
         }
         UiAction::Tool(Tool::Brush) => {
-            cr.set_line_width(1.9);
-            cr.move_to(cx - 6.0, cy + 4.5);
-            cr.curve_to(cx - 2.5, cy - 5.5, cx + 2.0, cy + 5.5, cx + 6.0, cy - 4.5);
+            cr.set_line_width(2.3);
+            cr.move_to(cx - 7.5, cy + 5.8);
+            cr.curve_to(cx - 3.0, cy - 7.0, cx + 2.5, cy + 7.0, cx + 7.5, cy - 5.8);
             cr.stroke();
         }
         UiAction::Tool(Tool::Highlighter) => {
             cr.set_color(fg.with_alpha(165));
-            cr.set_line_width(4.4);
-            cr.move_to(cx - 5.0, cy + 4.0);
-            cr.line_to(cx + 5.0, cy - 4.0);
+            cr.set_line_width(5.4);
+            cr.move_to(cx - 6.2, cy + 5.0);
+            cr.line_to(cx + 6.2, cy - 5.0);
             cr.stroke();
             cr.set_color(fg);
-            cr.set_line_width(1.4);
-            cr.move_to(cx - 5.5, cy + 6.0);
-            cr.line_to(cx + 5.5, cy + 6.0);
+            cr.set_line_width(1.8);
+            cr.move_to(cx - 7.0, cy + 7.5);
+            cr.line_to(cx + 7.0, cy + 7.5);
             cr.stroke();
         }
         UiAction::Tool(Tool::Arrow) => {
-            cr.set_line_width(1.7);
-            cr.move_to(cx - 5.5, cy + 5.5);
-            cr.line_to(cx + 5.0, cy - 5.0);
-            cr.move_to(cx - 0.5, cy - 5.0);
-            cr.line_to(cx + 5.0, cy - 5.0);
-            cr.line_to(cx + 5.0, cy + 0.5);
+            cr.set_line_width(2.1);
+            cr.move_to(cx - 7.0, cy + 7.0);
+            cr.line_to(cx + 6.5, cy - 6.5);
+            cr.move_to(cx - 0.5, cy - 6.5);
+            cr.line_to(cx + 6.5, cy - 6.5);
+            cr.line_to(cx + 6.5, cy + 0.5);
             cr.stroke();
         }
         UiAction::Tool(Tool::Rect) => {
-            cr.stroke_rounded_rect(cx - 6.0, cy - 4.5, 12.0, 9.0, 1.5, 1.6, fg);
+            cr.stroke_rounded_rect(cx - 7.5, cy - 5.8, 15.0, 11.6, 2.0, 2.0, fg);
         }
         UiAction::Tool(Tool::Ellipse) => {
             cr.save();
             cr.translate(cx, cy);
-            cr.scale(6.5, 4.8);
+            cr.scale(8.2, 6.0);
             cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
             cr.restore();
-            cr.set_line_width(1.6);
+            cr.set_line_width(2.0);
             cr.stroke();
         }
         UiAction::Tool(Tool::Line) => {
-            cr.set_line_width(1.7);
-            cr.move_to(cx - 6.0, cy + 5.0);
-            cr.line_to(cx + 6.0, cy - 5.0);
+            cr.set_line_width(2.1);
+            cr.move_to(cx - 7.5, cy + 6.2);
+            cr.line_to(cx + 7.5, cy - 6.2);
             cr.stroke();
         }
         UiAction::Tool(Tool::Mosaic) => {
-            let s = 3.8;
+            let s = 4.8;
             for gy in 0..3 {
                 for gx in 0..3 {
                     if (gx + gy) % 2 == 0 {
-                        cr.rectangle(cx - 5.7 + gx as f64 * s, cy - 5.7 + gy as f64 * s, s, s);
+                        cr.rectangle(cx - 7.2 + gx as f64 * s, cy - 7.2 + gy as f64 * s, s, s);
                     }
                 }
             }
             cr.fill();
         }
         UiAction::Tool(Tool::Blur) => {
-            cr.set_line_width(1.3);
+            cr.set_line_width(1.6);
             cr.set_color(fg.with_alpha(115));
-            cr.arc(cx, cy, 5.8, 0.0, std::f64::consts::TAU);
+            cr.arc(cx, cy, 7.4, 0.0, std::f64::consts::TAU);
             cr.stroke();
             cr.set_color(fg.with_alpha(185));
-            cr.arc(cx, cy, 3.4, 0.0, std::f64::consts::TAU);
+            cr.arc(cx, cy, 4.4, 0.0, std::f64::consts::TAU);
             cr.stroke();
             cr.set_color(fg);
-            cr.arc(cx, cy, 1.5, 0.0, std::f64::consts::TAU);
+            cr.arc(cx, cy, 2.0, 0.0, std::f64::consts::TAU);
             cr.fill();
         }
         UiAction::Tool(Tool::Marker) => {
-            cr.set_line_width(1.5);
-            cr.arc(cx, cy, 6.4, 0.0, std::f64::consts::TAU);
+            cr.set_line_width(1.9);
+            cr.arc(cx, cy, 8.2, 0.0, std::f64::consts::TAU);
             cr.stroke();
-            cr.draw_text_centered("1", cx, cy, font_family, 9.5, fg);
+            cr.draw_text_centered("1", cx, cy, font_family, 12.0, fg);
         }
         UiAction::Tool(Tool::Text) => {
-            cr.draw_text_centered("T", cx, cy, font_family, 14.0, fg);
-        }
-        UiAction::SizeDown => {
-            cr.set_line_width(1.7);
-            cr.move_to(cx - 4.0, cy);
-            cr.line_to(cx + 4.0, cy);
-            cr.stroke();
-        }
-        UiAction::SizeUp => {
-            cr.set_line_width(1.7);
-            cr.move_to(cx - 4.0, cy);
-            cr.line_to(cx + 4.0, cy);
-            cr.move_to(cx, cy - 4.0);
-            cr.line_to(cx, cy + 4.0);
-            cr.stroke();
+            cr.draw_text_centered("T", cx, cy, font_family, 17.5, fg);
         }
         UiAction::ToggleFill => {
             if canvas.filled {
-                cr.fill_rounded_rect(cx - 5.5, cy - 4.5, 11.0, 9.0, 2.0, fg);
+                cr.fill_rounded_rect(cx - 7.0, cy - 5.8, 14.0, 11.6, 2.5, fg);
             } else {
-                cr.stroke_rounded_rect(cx - 5.5, cy - 4.5, 11.0, 9.0, 2.0, 1.5, fg);
-                cr.set_line_width(1.2);
-                cr.move_to(cx - 4.5, cy + 3.5);
-                cr.line_to(cx + 4.5, cy - 3.5);
+                cr.stroke_rounded_rect(cx - 7.0, cy - 5.8, 14.0, 11.6, 2.5, 1.9, fg);
+                cr.set_line_width(1.6);
+                cr.move_to(cx - 5.8, cy + 4.4);
+                cr.line_to(cx + 5.8, cy - 4.4);
                 cr.stroke();
             }
         }
         UiAction::Undo => {
-            cr.set_line_width(1.6);
-            cr.move_to(cx - 5.0, cy - 1.5);
-            cr.line_to(cx + 2.0, cy - 1.5);
-            cr.curve_to(cx + 6.0, cy - 1.5, cx + 6.0, cy + 4.5, cx + 2.0, cy + 4.5);
-            cr.line_to(cx - 2.0, cy + 4.5);
-            cr.move_to(cx - 5.0, cy - 1.5);
-            cr.line_to(cx - 1.8, cy - 4.5);
-            cr.move_to(cx - 5.0, cy - 1.5);
-            cr.line_to(cx - 1.8, cy + 1.5);
+            cr.set_line_width(2.0);
+            cr.move_to(cx - 6.5, cy - 2.0);
+            cr.line_to(cx + 2.5, cy - 2.0);
+            cr.curve_to(cx + 7.5, cy - 2.0, cx + 7.5, cy + 5.8, cx + 2.5, cy + 5.8);
+            cr.line_to(cx - 2.5, cy + 5.8);
+            cr.move_to(cx - 6.5, cy - 2.0);
+            cr.line_to(cx - 2.4, cy - 5.8);
+            cr.move_to(cx - 6.5, cy - 2.0);
+            cr.line_to(cx - 2.4, cy + 2.0);
             cr.stroke();
         }
         UiAction::Redo => {
-            cr.set_line_width(1.6);
-            cr.move_to(cx + 5.0, cy - 1.5);
-            cr.line_to(cx - 2.0, cy - 1.5);
-            cr.curve_to(cx - 6.0, cy - 1.5, cx - 6.0, cy + 4.5, cx - 2.0, cy + 4.5);
-            cr.line_to(cx + 2.0, cy + 4.5);
-            cr.move_to(cx + 5.0, cy - 1.5);
-            cr.line_to(cx + 1.8, cy - 4.5);
-            cr.move_to(cx + 5.0, cy - 1.5);
-            cr.line_to(cx + 1.8, cy + 1.5);
+            cr.set_line_width(2.0);
+            cr.move_to(cx + 6.5, cy - 2.0);
+            cr.line_to(cx - 2.5, cy - 2.0);
+            cr.curve_to(cx - 7.5, cy - 2.0, cx - 7.5, cy + 5.8, cx - 2.5, cy + 5.8);
+            cr.line_to(cx + 2.5, cy + 5.8);
+            cr.move_to(cx + 6.5, cy - 2.0);
+            cr.line_to(cx + 2.4, cy - 5.8);
+            cr.move_to(cx + 6.5, cy - 2.0);
+            cr.line_to(cx + 2.4, cy + 2.0);
             cr.stroke();
         }
-        UiAction::Color(_) | UiAction::SizeBadge => {}
+        UiAction::Color(_) | UiAction::SizeSlider => {}
     }
 }
 
@@ -503,10 +571,10 @@ impl ContextMenu {
         can_redo: bool,
         show_toolbar: bool,
     ) -> Self {
-        let w = 204.0;
-        let pad_y = 6.0;
-        let item_h = 30.0;
-        let div_h = 9.0;
+        let w = 236.0;
+        let pad_y = 8.0;
+        let item_h = 36.0;
+        let div_h = 11.0;
 
         let mut items = Vec::with_capacity(7);
         let mut dividers = Vec::new();
@@ -574,21 +642,21 @@ impl ContextMenu {
 pub fn draw_context_menu(cr: &Context, menu: &ContextMenu, theme: &Theme, hover: Option<(f64, f64)>) {
     cr.fill_rounded_rect(
         menu.x - 2.0,
-        menu.y + 4.0,
+        menu.y + 5.0,
         menu.w + 4.0,
         menu.h + 2.0,
-        12.0,
-        Rgba(0, 0, 0, if theme.dark { 110 } else { 42 }),
+        14.0,
+        Rgba(0, 0, 0, if theme.dark { 115 } else { 44 }),
     );
-    cr.fill_rounded_rect(menu.x, menu.y, menu.w, menu.h, 10.0, theme.surface);
-    cr.stroke_rounded_rect(menu.x + 0.5, menu.y + 0.5, menu.w - 1.0, menu.h - 1.0, 10.0, 1.0, theme.border);
+    cr.fill_rounded_rect(menu.x, menu.y, menu.w, menu.h, 12.0, theme.surface);
+    cr.stroke_rounded_rect(menu.x + 0.5, menu.y + 0.5, menu.w - 1.0, menu.h - 1.0, 12.0, 1.0, theme.border);
 
     cr.set_color(theme.border);
     cr.set_line_width(1.0);
     for &dy in &menu.dividers {
         let y = menu.y + dy + 0.5;
-        cr.move_to(menu.x + 10.0, y);
-        cr.line_to(menu.x + menu.w - 10.0, y);
+        cr.move_to(menu.x + 12.0, y);
+        cr.line_to(menu.x + menu.w - 12.0, y);
         cr.stroke();
     }
 
@@ -596,7 +664,7 @@ pub fn draw_context_menu(cr: &Context, menu: &ContextMenu, theme: &Theme, hover:
     for it in &menu.items {
         let iy = menu.y + it.y;
         if it.enabled && hovered == Some(it.action) {
-            cr.fill_rounded_rect(menu.x + 5.0, iy + 2.0, menu.w - 10.0, it.h - 4.0, 6.0, theme.hover);
+            cr.fill_rounded_rect(menu.x + 6.0, iy + 2.0, menu.w - 12.0, it.h - 4.0, 7.0, theme.hover);
         }
         let fg = if it.enabled {
             theme.text
@@ -608,16 +676,16 @@ pub fn draw_context_menu(cr: &Context, menu: &ContextMenu, theme: &Theme, hover:
         } else {
             theme.text_dim.with_alpha(80)
         };
-        let (_, lh) = cr.measure_text(it.label, &theme.font_family, 12.5);
-        cr.draw_text(it.label, menu.x + 14.0, iy + (it.h - lh) * 0.5, &theme.font_family, 12.5, fg);
+        let (_, lh) = cr.measure_text(it.label, &theme.font_family, 14.0);
+        cr.draw_text(it.label, menu.x + 16.0, iy + (it.h - lh) * 0.5, &theme.font_family, 14.0, fg);
 
-        let (sw, sh) = cr.measure_text(it.shortcut, &theme.font_family, 11.0);
+        let (sw, sh) = cr.measure_text(it.shortcut, &theme.font_family, 12.0);
         cr.draw_text(
             it.shortcut,
-            menu.x + menu.w - 14.0 - sw,
+            menu.x + menu.w - 16.0 - sw,
             iy + (it.h - sh) * 0.5,
             &theme.font_family,
-            11.0,
+            12.0,
             sc_fg,
         );
     }
