@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::ffi::{Context, Surface, measure_text_standalone};
 use crate::theme::Rgba;
@@ -14,13 +14,12 @@ pub enum Tool {
     Ellipse,
     Line,
     Mosaic,
-    Blur,
     Marker,
     Text,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 12] = [
+    pub const ALL: [Tool; 11] = [
         Tool::Select,
         Tool::Crop,
         Tool::Brush,
@@ -30,7 +29,6 @@ impl Tool {
         Tool::Ellipse,
         Tool::Line,
         Tool::Mosaic,
-        Tool::Blur,
         Tool::Marker,
         Tool::Text,
     ];
@@ -46,7 +44,6 @@ impl Tool {
             Tool::Ellipse => "椭圆 (7)",
             Tool::Line => "直线 (8)",
             Tool::Mosaic => "马赛克 (9)",
-            Tool::Blur => "模糊 (B)",
             Tool::Marker => "序号 (0)",
             Tool::Text => "文字 (T)",
         }
@@ -136,11 +133,6 @@ pub enum Annotation {
         end: Pt,
         block: u32,
     },
-    Blur {
-        start: Pt,
-        end: Pt,
-        radius: u32,
-    },
     Marker {
         pos: Pt,
         number: u32,
@@ -156,8 +148,10 @@ pub enum Annotation {
     },
 }
 
+type Bounds = (f64, f64, f64, f64);
+
 impl Annotation {
-    pub fn bounds(&self, font_family: &str) -> (f64, f64, f64, f64) {
+    pub fn bounds(&self, font_family: &str) -> Bounds {
         match self {
             Annotation::Brush { points, width, .. } | Annotation::Highlighter { points, width, .. } => {
                 if points.is_empty() {
@@ -185,7 +179,7 @@ impl Annotation {
                     start.y.max(end.y) + pad,
                 )
             }
-            Annotation::Mosaic { start, end, .. } | Annotation::Blur { start, end, .. } => (
+            Annotation::Mosaic { start, end, .. } => (
                 start.x.min(end.x),
                 start.y.min(end.y),
                 start.x.max(end.x),
@@ -204,8 +198,7 @@ impl Annotation {
         }
     }
 
-    pub fn hit_test(&self, p: Pt, font_family: &str) -> bool {
-        let (x0, y0, x1, y1) = self.bounds(font_family);
+    fn hit_test(&self, p: Pt, (x0, y0, x1, y1): Bounds) -> bool {
         if p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1 {
             return false;
         }
@@ -235,8 +228,7 @@ impl Annotation {
             | Annotation::Rect { start, end, .. }
             | Annotation::Ellipse { start, end, .. }
             | Annotation::Line { start, end, .. }
-            | Annotation::Mosaic { start, end, .. }
-            | Annotation::Blur { start, end, .. } => {
+            | Annotation::Mosaic { start, end, .. } => {
                 start.x += dx;
                 start.y += dy;
                 end.x += dx;
@@ -284,6 +276,8 @@ pub struct Canvas {
     pub next_marker: u32,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    hit_font: String,
+    hit_bounds: Vec<(Weak<Annotation>, Bounds)>,
 }
 
 impl Canvas {
@@ -304,6 +298,8 @@ impl Canvas {
             next_marker: 1,
             undo: Vec::new(),
             redo: Vec::new(),
+            hit_font: String::new(),
+            hit_bounds: Vec::new(),
         }
     }
 
@@ -361,8 +357,7 @@ impl Canvas {
                 | Annotation::Rect { start, end, .. }
                 | Annotation::Ellipse { start, end, .. }
                 | Annotation::Line { start, end, .. }
-                | Annotation::Mosaic { start, end, .. }
-                | Annotation::Blur { start, end, .. } => (end.x - start.x).hypot(end.y - start.y) >= 2.0,
+                | Annotation::Mosaic { start, end, .. } => (end.x - start.x).hypot(end.y - start.y) >= 2.0,
                 Annotation::Text { text, .. } => !text.trim().is_empty(),
                 Annotation::Marker { .. } => true,
             };
@@ -397,9 +392,21 @@ impl Canvas {
         false
     }
 
-    pub fn hit_test(&self, base_pt: Pt, font_family: &str) -> Option<usize> {
+    pub fn hit_test(&mut self, base_pt: Pt, font_family: &str) -> Option<usize> {
+        // Rc::make_mut detaches weak references when a layer moves. This also
+        // catches undo/redo and deletions without retaining any stroke data.
+        if self.hit_font != font_family {
+            self.hit_font = font_family.to_owned();
+            self.hit_bounds.clear();
+        }
+        self.hit_bounds.resize_with(self.annotations.len(), || (Weak::new(), Bounds::default()));
         for (i, ann) in self.annotations.iter().enumerate().rev() {
-            if ann.hit_test(base_pt, font_family) {
+            let (source, bounds) = &mut self.hit_bounds[i];
+            if source.as_ptr() != Rc::as_ptr(ann) {
+                *bounds = ann.bounds(font_family);
+                *source = Rc::downgrade(ann);
+            }
+            if ann.hit_test(base_pt, *bounds) {
                 return Some(i);
             }
         }
@@ -416,6 +423,10 @@ impl Canvas {
 
     /// Render the cropped image + committed annotations into a full-res Cairo Surface.
     pub fn render_cropped(&self, font_family: &str) -> Surface {
+        self.render_prefix(font_family, self.annotations.len())
+    }
+
+    fn render_prefix(&self, font_family: &str, end: usize) -> Surface {
         let mut surf = Surface::new(self.crop.w.max(1), self.crop.h.max(1)).expect("render surface");
         let bw = self.base.stride();
         let cw = self.crop.w as usize;
@@ -431,11 +442,70 @@ impl Canvas {
         }
         surf.mark_dirty();
 
+        self.draw_layers(&mut surf, &self.annotations[..end], font_family);
+        surf
+    }
+
+    fn draw_layers(&self, surf: &mut Surface, layers: &[Rc<Annotation>], font: &str) {
         let ox = -(self.crop.x as f64);
         let oy = -(self.crop.y as f64);
-        for ann in &self.annotations {
-            draw_annotation(&mut surf, ann, ox, oy, font_family);
+        for ann in layers {
+            draw_annotation(surf, ann, ox, oy, font);
         }
+    }
+
+}
+
+fn damage_region(
+    source: &Surface, active: &Annotation, crop: CropRect, font: &str,
+) -> Option<(usize, usize, usize, usize)> {
+    let (ox, oy) = (-(crop.x as f64), -(crop.y as f64));
+    let (x0, y0, x1, y1) = active.bounds(font);
+    // Hit-test bounds omit the wide highlighter stroke and arrow wings.
+    let pad = match active {
+        Annotation::Highlighter { width, .. } => (width * 1.75).max(8.0),
+        Annotation::Arrow { width, .. } => (width * 2.0).max(16.0),
+        _ => 0.0,
+    } + 2.0;
+    clamp_region(source, x0 + ox - pad, y0 + oy - pad, x1 + ox + pad, y1 + oy + pad)
+}
+
+/// While moving a top layer, keep only the pixels it covered. The surface
+/// moves out of the committed cache on motion and goes back after drawing.
+#[derive(Default)]
+pub struct DragPatch {
+    previous: Option<Surface>,
+    damage: Option<(usize, usize, usize, usize)>,
+    pixels: Vec<u8>,
+}
+
+impl DragPatch {
+    pub fn stage(&mut self, image: Surface) {
+        // Multiple motions or a clipboard export can precede a single frame.
+        self.previous.get_or_insert(image);
+    }
+
+    pub fn draw(&mut self, canvas: &Canvas, idx: usize, font: &str) -> Surface {
+        let mut surf = self.previous.take().unwrap_or_else(|| canvas.render_prefix(font, idx));
+        let stride = surf.stride();
+        if let Some((x0, y0, x1, y1)) = self.damage {
+            let data = surf.data_mut();
+            for (y, row) in (y0..y1).zip(self.pixels.chunks_exact((x1 - x0) * 4)) {
+                data[y * stride + x0 * 4..y * stride + x1 * 4].copy_from_slice(row);
+            }
+            surf.mark_dirty();
+        }
+        let active = &canvas.annotations[idx];
+        self.damage = damage_region(&surf, active, canvas.crop, font);
+        self.pixels.clear();
+        if let Some((x0, y0, x1, y1)) = self.damage {
+            let data = surf.data();
+            self.pixels.reserve((x1 - x0) * (y1 - y0) * 4);
+            for y in y0..y1 {
+                self.pixels.extend_from_slice(&data[y * stride + x0 * 4..y * stride + x1 * 4]);
+            }
+        }
+        canvas.draw_layers(&mut surf, &canvas.annotations[idx..], font);
         surf
     }
 }
@@ -465,14 +535,7 @@ impl Preview {
             self.image.mark_dirty();
         }
         let (ox, oy) = (-(crop.x as f64), -(crop.y as f64));
-        let (x0, y0, x1, y1) = active.bounds(font);
-        // Hit-test bounds omit the wide highlighter stroke and arrow wings.
-        let pad = match active {
-            Annotation::Highlighter { width, .. } => (width * 1.75).max(8.0),
-            Annotation::Arrow { width, .. } => (width * 2.0).max(16.0),
-            _ => 0.0,
-        } + 2.0;
-        self.damage = clamp_region(source, x0 + ox - pad, y0 + oy - pad, x1 + ox + pad, y1 + oy + pad);
+        self.damage = damage_region(source, active, crop, font);
         draw_annotation(&mut self.image, active, ox, oy, font);
         &self.image
     }
@@ -501,10 +564,6 @@ pub fn draw_annotation(surf: &mut Surface, ann: &Annotation, ox: f64, oy: f64, f
     match ann {
         Annotation::Mosaic { start, end, block } => {
             apply_mosaic(surf, start.x + ox, start.y + oy, end.x + ox, end.y + oy, (*block).max(4));
-            return;
-        }
-        Annotation::Blur { start, end, radius } => {
-            apply_box_blur(surf, start.x + ox, start.y + oy, end.x + ox, end.y + oy, (*radius).max(2));
             return;
         }
         _ => {}
@@ -620,7 +679,7 @@ pub fn draw_annotation(surf: &mut Surface, ann: &Annotation, ox: f64, oy: f64, f
             }
             cr.draw_text(text, x, y, font_family, *size, *color);
         }
-        Annotation::Mosaic { .. } | Annotation::Blur { .. } => {}
+        Annotation::Mosaic { .. } => {}
     }
 }
 
@@ -714,72 +773,6 @@ fn apply_mosaic(surf: &mut Surface, x0: f64, y0: f64, x1: f64, y1: f64, block: u
     surf.mark_dirty();
 }
 
-fn apply_box_blur(surf: &mut Surface, x0: f64, y0: f64, x1: f64, y1: f64, radius: u32) {
-    let Some((rx0, ry0, rx1, ry1)) = clamp_region(surf, x0, y0, x1, y1) else { return };
-    let stride = surf.stride();
-    let rw = rx1 - rx0;
-    let rh = ry1 - ry0;
-    let r = (radius as usize).clamp(1, 24);
-    let data = surf.data_mut();
-
-    // Keep only the horizontally filtered rows still needed by the vertical
-    // window. Each source row is read before its pixels are overwritten.
-    let window = 2 * r + 1;
-    let mut rows = vec![[0u8; 4]; rw * window];
-    let mut columns = vec![[0u32; 4]; rw];
-    for _ in 0..2 {
-        columns.fill([0; 4]);
-        for next_y in 0..rh + r {
-            let slot = (next_y % window) * rw;
-            let row = &mut rows[slot..slot + rw];
-            if next_y >= window {
-                for (sum, pixel) in columns.iter_mut().zip(row.iter()) {
-                    for c in 0..4 {
-                        sum[c] -= pixel[c] as u32;
-                    }
-                }
-            }
-            if next_y < rh {
-                let start = (ry0 + next_y) * stride + rx0 * 4;
-                let src = &data[start..start + rw * 4];
-                let mut sum = [0u32; 4];
-                for next_x in 0..rw + r {
-                    if next_x >= window {
-                        let i = (next_x - window) * 4;
-                        for c in 0..4 {
-                            sum[c] -= src[i + c] as u32;
-                        }
-                    }
-                    if next_x < rw {
-                        for c in 0..4 {
-                            sum[c] += src[next_x * 4 + c] as u32;
-                        }
-                    }
-                    if next_x >= r {
-                        let x = next_x - r;
-                        let count = ((next_x + 1).min(rw) - x.saturating_sub(r)) as u32;
-                        // Truncate after each axis, exactly as in the two-pass box filter.
-                        row[x] = sum.map(|v| (v / count) as u8);
-                        for c in 0..4 {
-                            columns[x][c] += row[x][c] as u32;
-                        }
-                    }
-                }
-            }
-            if next_y >= r {
-                let y = next_y - r;
-                let count = ((next_y + 1).min(rh) - y.saturating_sub(r)) as u32;
-                let start = (ry0 + y) * stride + rx0 * 4;
-                let dst = &mut data[start..start + rw * 4];
-                for (pixel, sum) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
-                    *pixel = sum.map(|v| (v / count) as u8);
-                }
-            }
-        }
-    }
-    surf.mark_dirty();
-}
-
 fn dist_to_segment(p: Pt, a: Pt, b: Pt) -> f64 {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
@@ -794,40 +787,6 @@ fn dist_to_segment(p: Pt, a: Pt, b: Pt) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn blur_matches_naive_filter_including_edges_and_alpha() {
-        for (w, h, r) in [(1, 3, 24), (19, 1, 2), (8, 7, 4), (61, 57, 24), (31, 27, 1)] {
-            let mut surf = Surface::new(w + 4, h + 4).unwrap();
-            let stride = surf.stride();
-            for (i, byte) in surf.data_mut().iter_mut().enumerate() {
-                *byte = (i * 137 + i / 17) as u8;
-            }
-            surf.mark_dirty();
-            let mut expected = surf.data().to_vec();
-            let (w, h) = (w as usize, h as usize);
-            for horizontal in [true, false, true, false] {
-                let src = expected.clone();
-                let (lines, length, step, across) = if horizontal {
-                    (h, w, 4, stride)
-                } else {
-                    (w, h, stride, 4)
-                };
-                for line in 0..lines {
-                    for i in 0..length {
-                        let range = i.saturating_sub(r)..(i + r + 1).min(length);
-                        for c in 0..4 {
-                            let base = 2 * stride + 8 + line * across + c;
-                            let sum: usize = range.clone().map(|j| src[base + j * step] as usize).sum();
-                            expected[base + i * step] = (sum / range.len()) as u8;
-                        }
-                    }
-                }
-            }
-            apply_box_blur(&mut surf, 2., 2., w as f64 + 2., h as f64 + 2., r as u32);
-            assert_eq!(surf.data(), expected);
-        }
-    }
 
     #[test]
     fn drag_preview_restores_previous_pixels_without_changing_source() {
@@ -845,7 +804,6 @@ mod tests {
         for ann in [
             Annotation::Highlighter { points: vec![start, end], color, width: 33. },
             Annotation::Arrow { start: end, end: start, color, width: 40. },
-            Annotation::Blur { start, end, radius: 8 },
             Annotation::Mosaic { start, end, block: 7 },
             Annotation::Brush { points: vec![Pt::new(329., 23.)], color, width: 8. },
         ] {

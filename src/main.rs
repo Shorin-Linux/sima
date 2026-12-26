@@ -8,7 +8,7 @@ mod wayland;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use canvas::{Annotation, Canvas, PRESET_COLORS, Preview, Pt, Tool, draw_annotation, snap_angle, snap_square};
@@ -77,12 +77,6 @@ impl View {
     }
 }
 
-enum SaveDialogMsg {
-    Picked(PathBuf),
-    Canceled,
-    Error(String),
-}
-
 struct TextEdit {
     pos: Pt,
     text: String,
@@ -123,11 +117,14 @@ struct App {
     last_menu_hover: Option<MenuAction>,
     dragging_ann: Option<(usize, Pt)>,
     drag_has_moved: bool,
+    drag_patch: Option<canvas::DragPatch>,
 
     // Save path state & async native file chooser
     saved_path: Option<PathBuf>,
     last_save_dir: Option<PathBuf>,
-    save_dialog_rx: Option<Receiver<SaveDialogMsg>>,
+    initial_state: io::SavedState,
+    exit_png: Option<Vec<u8>>,
+    save_dialog: Option<io::SaveDialog>,
     has_copied: bool,
 
     // Toast & lifecycle
@@ -178,9 +175,12 @@ impl App {
             last_menu_hover: None,
             dragging_ann: None,
             drag_has_moved: false,
+            drag_patch: None,
             saved_path: None,
-            last_save_dir: cached.last_save_dir,
-            save_dialog_rx: None,
+            last_save_dir: cached.last_save_dir.clone(),
+            initial_state: cached,
+            exit_png: None,
+            save_dialog: None,
             has_copied: false,
             toast: None,
             last_theme_check: Instant::now(),
@@ -190,16 +190,28 @@ impl App {
     }
 
     fn persist_state(&self) {
-        io::save_state(&io::SavedState {
+        let current = io::SavedState {
             color: Some(self.canvas.color),
             stroke_width: Some(self.canvas.stroke_width),
             font_size: Some(self.canvas.font_size),
             filled: Some(self.canvas.filled),
             last_save_dir: self.last_save_dir.clone(),
-        });
+        };
+        // An unchanged window must not overwrite settings from a newer window.
+        if current != self.initial_state {
+            io::save_state(&current);
+        }
     }
 
     fn invalidate_cache(&mut self) {
+        self.drag_patch = None;
+        self.invalidate_foreground();
+    }
+
+    fn invalidate_foreground(&mut self) {
+        if let Some(patch) = &mut self.drag_patch && let Some(image) = self.cached_cropped.take() {
+            patch.stage(image);
+        }
         self.preview = None;
         self.cached_cropped = None;
         self.has_copied = false;
@@ -392,12 +404,29 @@ impl App {
         self.canvas.active = None;
         self.preview = None;
         self.canvas.selected = None;
+        self.drag_patch = None;
+        self.dragging_ann = None;
         self.canvas.tool = tool;
         self.dirty = true;
     }
 
+    fn prepare_drag(&mut self) {
+        let font = &self.theme.font_family;
+        if self.cached_cropped.is_none() && self.drag_has_moved
+            && let Some((idx, _)) = self.dragging_ann
+            && self.canvas.selected == Some(idx)
+            && idx + 1 == self.canvas.annotations.len()
+            // Pango ink can extend beyond logical text and marker bounds.
+            && !matches!(*self.canvas.annotations[idx], Annotation::Text { .. } | Annotation::Marker { .. })
+        {
+            let patch = self.drag_patch.get_or_insert_default();
+            self.cached_cropped = Some(patch.draw(&self.canvas, idx, font));
+        }
+    }
+
     fn do_copy(&mut self, win: &mut WaylandWindow) {
         self.commit_text_edit(win);
+        self.prepare_drag();
         let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
         match io::copy_surface(surf, self.cfg.copy_command.as_deref()) {
             Ok(()) => {
@@ -413,10 +442,15 @@ impl App {
     }
 
     fn copy_on_exit_if_needed(&mut self, win: &mut WaylandWindow) {
+        self.commit_text_edit(win);
         if self.has_copied {
             return;
         }
-        self.commit_text_edit(win);
+        if let Some(png) = self.exit_png.take() {
+            self.has_copied = io::copy_png(&png, self.cfg.copy_command.as_deref()).is_ok();
+            return;
+        }
+        self.prepare_drag();
         let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
         if io::copy_surface(surf, self.cfg.copy_command.as_deref()).is_ok() {
             self.has_copied = true;
@@ -425,9 +459,10 @@ impl App {
 
     fn save_to_path(&mut self, path: &Path, win: &mut WaylandWindow) {
         self.commit_text_edit(win);
+        self.prepare_drag();
         let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
         match io::save_surface(surf, path) {
-            Ok(()) => {
+            Ok(png) => {
                 self.saved_path = Some(path.to_owned());
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
@@ -443,9 +478,12 @@ impl App {
                     "sima",
                     &format!("已保存到 {}", path.display()),
                 );
-                self.show_toast(format!("已保存: {display}"));
                 if self.cfg.early_exit {
+                    // Auto-copy on exit uses this exact PNG without a second encode.
+                    self.exit_png = Some(png);
                     self.should_exit = true;
+                } else {
+                    self.show_toast(format!("已保存: {display}"));
                 }
             }
             Err(e) => self.show_toast(e),
@@ -466,7 +504,7 @@ impl App {
             }
         }
 
-        if self.save_dialog_rx.is_some() {
+        if self.save_dialog.is_some() {
             return;
         }
         let default_path = self
@@ -484,41 +522,26 @@ impl App {
                 resolved
             });
 
-        let (tx, rx) = mpsc::channel();
-        self.save_dialog_rx = Some(rx);
-        std::thread::spawn(move || {
-            let msg = match io::pick_save_path(&default_path) {
-                Ok(Some(p)) => SaveDialogMsg::Picked(p),
-                Ok(None) => SaveDialogMsg::Canceled,
-                Err(e) => SaveDialogMsg::Error(e),
-            };
-            let _ = tx.send(msg);
-        });
+        match io::SaveDialog::open(&default_path) {
+            Ok(dialog) => self.save_dialog = Some(dialog),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.save_to_path(&resolve_output_path(None), win);
+            }
+            Err(e) => self.show_toast(format!("打开文件选择器失败: {e}")),
+        }
     }
 
     fn poll_save_dialog(&mut self, win: &mut WaylandWindow) {
-        let Some(rx) = self.save_dialog_rx.as_ref() else {
+        let Some(dialog) = self.save_dialog.as_mut() else { return };
+        let result = dialog.poll();
+        if matches!(result, Ok(Poll::Pending)) {
             return;
-        };
-        match rx.try_recv() {
-            Ok(SaveDialogMsg::Picked(path)) => {
-                self.save_dialog_rx = None;
-                self.save_to_path(&path, win);
-            }
-            Ok(SaveDialogMsg::Canceled) => {
-                self.save_dialog_rx = None;
-            }
-            Ok(SaveDialogMsg::Error(e)) => {
-                self.save_dialog_rx = None;
-                // Fallback to default output path if no GUI file chooser exists
-                let fallback = resolve_output_path(None);
-                self.save_to_path(&fallback, win);
-                let _ = e;
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.save_dialog_rx = None;
-            }
+        }
+        self.save_dialog = None;
+        match result {
+            Ok(Poll::Ready(Some(path))) => self.save_to_path(&path, win),
+            Err(e) => self.show_toast(format!("文件选择器读取失败: {e}")),
+            _ => {}
         }
     }
 
@@ -826,6 +849,7 @@ impl App {
 
         self.commit_text_edit(win);
         self.left_down = true;
+        self.drag_patch = None;
         self.drag_has_moved = false;
 
         match self.canvas.tool {
@@ -906,15 +930,6 @@ impl App {
                 });
                 self.dirty = true;
             }
-            Tool::Blur => {
-                let radius = (self.canvas.stroke_width * 1.5).round().clamp(4.0, 40.0) as u32;
-                self.canvas.active = Some(Annotation::Blur {
-                    start: base_pt,
-                    end: base_pt,
-                    radius,
-                });
-                self.dirty = true;
-            }
             Tool::Marker => {
                 self.canvas.push_undo();
                 let num = self.canvas.next_marker;
@@ -948,7 +963,7 @@ impl App {
             if let Some(ann) = self.canvas.annotations.get_mut(idx) {
                 Rc::make_mut(ann).translate(base_pt.x - prev.x, base_pt.y - prev.y);
                 self.dragging_ann = Some((idx, base_pt));
-                self.invalidate_cache();
+                self.invalidate_foreground();
             }
             return;
         }
@@ -975,8 +990,7 @@ impl App {
                 }
                 Annotation::Rect { start, end, .. }
                 | Annotation::Ellipse { start, end, .. }
-                | Annotation::Mosaic { start, end, .. }
-                | Annotation::Blur { start, end, .. } => {
+                | Annotation::Mosaic { start, end, .. } => {
                     *end = if self.shift_down { snap_square(*start, base_pt) } else { base_pt };
                     self.dirty = true;
                 }
@@ -999,6 +1013,7 @@ impl App {
         }
         self.left_down = false;
         self.dragging_ann = None;
+        self.drag_patch = None;
 
         if self.canvas.active.is_some() {
             let previous_len = self.canvas.annotations.len();
@@ -1144,7 +1159,6 @@ impl App {
             0x0037 | 0x0065 => self.set_tool(Tool::Ellipse, win),     // 7 / e
             0x0038 | 0x006c => self.set_tool(Tool::Line, win),        // 8 / l
             0x0039 | 0x006d => self.set_tool(Tool::Mosaic, win),      // 9 / m
-            0x0075 => self.set_tool(Tool::Blur, win),                 // u
             0x006e => self.set_tool(Tool::Marker, win),               // n
             0x0074 => self.set_tool(Tool::Text, win),                 // t
             0x0066 => {                                               // f
@@ -1177,6 +1191,7 @@ impl App {
             Rgba(0, 0, 0, if self.theme.dark { 95 } else { 32 }),
         );
 
+        self.prepare_drag();
         let font = &self.theme.font_family;
         let source = self.canvas.committed(&mut self.cached_cropped, font);
         let image = if let Some(active) = &self.canvas.active {
@@ -1364,11 +1379,13 @@ fn main() {
                 timeout_ms = timeout_ms.min(rem.max(10));
             }
         }
-        if app.save_dialog_rx.is_some() {
+        let dialog_fd = app.save_dialog.as_ref().and_then(io::SaveDialog::fd);
+        // A chooser can close stdout just before it exits. Don't poll a hung-up fd.
+        if app.save_dialog.is_some() && dialog_fd.is_none() {
             timeout_ms = timeout_ms.min(80);
         }
 
-        let events = match win.poll_events(timeout_ms) {
+        let events = match win.poll_events(timeout_ms, dialog_fd) {
             Ok(ev) => ev,
             Err(e) => {
                 eprintln!("sima: {e}");
@@ -1388,6 +1405,9 @@ fn main() {
             break;
         }
         app.poll_save_dialog(&mut win);
+        if app.should_exit {
+            break;
+        }
 
         // Live-reload GTK theme every ~1.5s
         if app.last_theme_check.elapsed() >= Duration::from_millis(1500) {
@@ -1418,6 +1438,7 @@ fn main() {
         }
     }
 
+    app.save_dialog = None;
     app.copy_on_exit_if_needed(&mut win);
     app.persist_state();
 }
@@ -1456,7 +1477,6 @@ mod tests {
         let end = Pt::new(52., 60.);
         for ann in [
             Annotation::Brush { points: vec![start, end], color: PRESET_COLORS[0], width: 4. },
-            Annotation::Blur { start, end, radius: 3 },
             Annotation::Mosaic { start, end, block: 5 },
         ] {
             app.canvas.active = Some(ann);

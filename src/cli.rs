@@ -79,7 +79,7 @@ where
                     Some(t) => cfg.initial_tool = t,
                     None => {
                         return ParseResult::Error(format!(
-                            "未知工具 '{v}'（可选: pointer/select, crop, brush, highlighter, arrow, rectangle, ellipse, line, blur, mosaic, marker, text）"
+                            "未知工具 '{v}'（可选: pointer/select, crop, brush, highlighter, arrow, rectangle, ellipse, line, mosaic, marker, text）"
                         ));
                     }
                 },
@@ -125,7 +125,6 @@ fn parse_tool(s: &str) -> Option<Tool> {
         "rect" | "rectangle" => Some(Tool::Rect),
         "ellipse" | "circle" => Some(Tool::Ellipse),
         "line" => Some(Tool::Line),
-        "blur" => Some(Tool::Blur),
         "mosaic" | "pixelate" => Some(Tool::Mosaic),
         "marker" | "number" | "counter" => Some(Tool::Marker),
         "text" => Some(Tool::Text),

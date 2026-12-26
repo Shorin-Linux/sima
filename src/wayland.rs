@@ -1,5 +1,5 @@
 use std::io::ErrorKind;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -479,7 +479,7 @@ impl WaylandWindow {
     }
 
     /// Poll for Wayland events, blocking up to `timeout_ms` (`-1` = wait forever, `0` = non-blocking).
-    pub fn poll_events(&mut self, timeout_ms: i32) -> Result<Vec<WlEvent>, String> {
+    pub fn poll_events(&mut self, timeout_ms: i32, dialog_fd: Option<BorrowedFd<'_>>) -> Result<Vec<WlEvent>, String> {
         let dispatched = self.queue
             .dispatch_pending(&mut self.state)
             .map_err(|e| format!("Wayland 事件分发错误: {e}"))?;
@@ -494,12 +494,16 @@ impl WaylandWindow {
         // either can unblock a pending redraw. Never sleep through them.
         if dispatched == 0 && self.state.events.is_empty() && timeout_ms != 0 {
             if let Some(guard) = self.queue.prepare_read() {
-                let mut pfd = libc::pollfd {
-                    fd: guard.connection_fd().as_raw_fd(),
-                    events: interest,
-                    revents: 0,
-                };
-                let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                let mut fds = [
+                    libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: interest, revents: 0 },
+                    libc::pollfd {
+                        fd: dialog_fd.map_or(-1, |fd| fd.as_raw_fd()),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
+                let pfd = fds[0];
                 if ret < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() != ErrorKind::Interrupted {

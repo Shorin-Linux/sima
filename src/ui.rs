@@ -91,8 +91,9 @@ impl ToolbarLayout {
         let sw_w = 26.0;
         let slider_w = 146.0;
 
-        // Group A: 12 tools
-        let tools_w = 12.0 * btn + 11.0 * gap;
+        // Group A: tools
+        let n_tools = Tool::ALL.len() as f64;
+        let tools_w = n_tools * btn + (n_tools - 1.0) * gap;
         // Group B: 7 colors + divider + size slider + fill + divider + undo/redo/reset + divider + copy/save
         let colors_w = 7.0 * sw_w + 6.0 * 2.0;
         let group_b_w = colors_w
@@ -489,18 +490,6 @@ fn draw_icon(cr: &Context, action: UiAction, cx: f64, cy: f64, fg: Rgba, canvas:
                     }
                 }
             }
-            cr.fill();
-        }
-        UiAction::Tool(Tool::Blur) => {
-            cr.set_line_width(1.6);
-            cr.set_color(fg.with_alpha(115));
-            cr.arc(cx, cy, 7.4, 0.0, std::f64::consts::TAU);
-            cr.stroke();
-            cr.set_color(fg.with_alpha(185));
-            cr.arc(cx, cy, 4.4, 0.0, std::f64::consts::TAU);
-            cr.stroke();
-            cr.set_color(fg);
-            cr.arc(cx, cy, 2.0, 0.0, std::f64::consts::TAU);
             cr.fill();
         }
         UiAction::Tool(Tool::Marker) => {

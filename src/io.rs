@@ -1,6 +1,8 @@
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::task::Poll;
 
 use crate::ffi::{Surface, decode_with_gdk_pixbuf};
 use crate::theme::Rgba;
@@ -196,19 +198,23 @@ fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, String> {
 }
 
 /// Save Cairo ARGB32 surface as PNG (creating parent dirs automatically).
-pub fn save_surface(surf: &Surface, path: &Path) -> Result<(), String> {
+pub fn save_surface(surf: &Surface, path: &Path) -> Result<Vec<u8>, String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
     let png = surf.to_png_bytes()?;
-    std::fs::write(path, png).map_err(|e| format!("保存失败: {e}"))
+    std::fs::write(path, &png).map_err(|e| format!("保存失败: {e}"))?;
+    Ok(png)
 }
 
 /// Copy PNG bytes to clipboard using custom command or `wl-copy --type image/png`.
 pub fn copy_surface(surf: &Surface, copy_cmd: Option<&str>) -> Result<(), String> {
-    let png = surf.to_png_bytes()?;
+    copy_png(&surf.to_png_bytes()?, copy_cmd)
+}
+
+pub fn copy_png(png: &[u8], copy_cmd: Option<&str>) -> Result<(), String> {
     let mut child = if let Some(cmd) = copy_cmd {
         Command::new("sh")
             .args(["-c", cmd])
@@ -227,7 +233,7 @@ pub fn copy_surface(surf: &Surface, copy_cmd: Option<&str>) -> Result<(), String
             .map_err(|e| format!("无法调用 wl-copy: {e}"))?
     };
     // Close stdin before waiting and reap even if the command closed its pipe early.
-    let written = child.stdin.take().unwrap().write_all(&png);
+    let written = child.stdin.take().unwrap().write_all(png);
     let status = child.wait().map_err(|e| format!("等待复制命令失败: {e}"))?;
     written.map_err(|e| format!("写入剪贴板失败: {e}"))?;
     if !status.success() {
@@ -253,54 +259,87 @@ pub fn notify(disabled: bool, summary: &str, body: &str) {
     }
 }
 
-/// Open a native save-file dialog (`zenity` GTK4 or `kdialog` fallback).
-/// Returns `Ok(Some(path))` if chosen, `Ok(None)` if canceled, or `Err` if no dialog tool is available.
-pub fn pick_save_path(default_path: &Path) -> Result<Option<PathBuf>, String> {
-    if let Some(parent) = default_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let default_str = default_path.to_string_lossy().into_owned();
+/// Own the chooser for exactly as long as its parent window is interested.
+pub struct SaveDialog {
+    child: Child,
+    output: Vec<u8>,
+}
 
-    if let Ok(out) = Command::new("zenity")
-        .args([
+impl SaveDialog {
+    pub fn open(default_path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = default_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let name = default_path.to_string_lossy();
+        let spawn = |cmd: &mut Command| {
+            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        };
+        let child = spawn(Command::new("zenity").args([
             "--file-selection",
             "--save",
             "--title=保存标注图片",
-            &format!("--filename={default_str}"),
+            &format!("--filename={name}"),
             "--file-filter=PNG 图片 (*.png) | *.png",
             "--file-filter=所有文件 | *",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !chosen.is_empty() {
-                return Ok(Some(ensure_png_ext(PathBuf::from(chosen))));
-            }
-        }
-        return Ok(None);
+        ]))
+        .or_else(|_| spawn(Command::new("kdialog").args(["--getsavefilename", &name, "image/png"])))?;
+        Self::from_child(child)
     }
 
-    if let Ok(out) = Command::new("kdialog")
-        .args(["--getsavefilename", &default_str, "image/png"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !chosen.is_empty() {
-                return Ok(Some(ensure_png_ext(PathBuf::from(chosen))));
-            }
+    fn from_child(child: Child) -> std::io::Result<Self> {
+        let dialog = Self { child, output: Vec::new() };
+        let fd = dialog.fd().ok_or(ErrorKind::BrokenPipe)?.as_raw_fd();
+        // Only the parent's end of this private pipe is made non-blocking.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        return Ok(None);
+        Ok(dialog)
     }
 
-    Err("未找到文件选择器 (zenity/kdialog)".into())
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        self.child.stdout.as_ref().map(AsFd::as_fd)
+    }
+
+    /// Drain the pipe even before exit so a writer
+    /// can never block on a full pipe while the parent waits for it.
+    pub fn poll(&mut self) -> std::io::Result<Poll<Option<PathBuf>>> {
+        let status = self.child.try_wait()?;
+        if let Some(pipe) = self.child.stdout.as_mut() {
+            let mut buf = [0u8; 1024];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => {
+                        self.child.stdout = None;
+                        break;
+                    }
+                    Ok(n) => {
+                        if self.output.len() + n > libc::PATH_MAX as usize + 1 {
+                            return Err(ErrorKind::InvalidData.into());
+                        }
+                        self.output.extend_from_slice(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let Some(status) = status else { return Ok(Poll::Pending) };
+        let chosen = String::from_utf8_lossy(&self.output);
+        let path = chosen.trim();
+        Ok(Poll::Ready((status.success() && !path.is_empty()).then(|| ensure_png_ext(PathBuf::from(path)))))
+    }
+}
+
+impl Drop for SaveDialog {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 fn ensure_png_ext(mut p: PathBuf) -> PathBuf {
