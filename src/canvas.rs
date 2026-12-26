@@ -771,8 +771,8 @@ fn apply_box_blur(surf: &mut Surface, x0: f64, y0: f64, x1: f64, y1: f64, radius
                 let count = ((next_y + 1).min(rh) - y.saturating_sub(r)) as u32;
                 let start = (ry0 + y) * stride + rx0 * 4;
                 let dst = &mut data[start..start + rw * 4];
-                for (pixel, sum) in dst.chunks_exact_mut(4).zip(&columns) {
-                    pixel.copy_from_slice(&sum.map(|v| (v / count) as u8));
+                for (pixel, sum) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+                    *pixel = sum.map(|v| (v / count) as u8);
                 }
             }
         }
@@ -794,6 +794,68 @@ fn dist_to_segment(p: Pt, a: Pt, b: Pt) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blur_matches_naive_filter_including_edges_and_alpha() {
+        for (w, h, r) in [(1, 3, 24), (19, 1, 2), (8, 7, 4), (61, 57, 24), (31, 27, 1)] {
+            let mut surf = Surface::new(w + 4, h + 4).unwrap();
+            let stride = surf.stride();
+            for (i, byte) in surf.data_mut().iter_mut().enumerate() {
+                *byte = (i * 137 + i / 17) as u8;
+            }
+            surf.mark_dirty();
+            let mut expected = surf.data().to_vec();
+            let (w, h) = (w as usize, h as usize);
+            for horizontal in [true, false, true, false] {
+                let src = expected.clone();
+                let (lines, length, step, across) = if horizontal {
+                    (h, w, 4, stride)
+                } else {
+                    (w, h, stride, 4)
+                };
+                for line in 0..lines {
+                    for i in 0..length {
+                        let range = i.saturating_sub(r)..(i + r + 1).min(length);
+                        for c in 0..4 {
+                            let base = 2 * stride + 8 + line * across + c;
+                            let sum: usize = range.clone().map(|j| src[base + j * step] as usize).sum();
+                            expected[base + i * step] = (sum / range.len()) as u8;
+                        }
+                    }
+                }
+            }
+            apply_box_blur(&mut surf, 2., 2., w as f64 + 2., h as f64 + 2., r as u32);
+            assert_eq!(surf.data(), expected);
+        }
+    }
+
+    #[test]
+    fn drag_preview_restores_previous_pixels_without_changing_source() {
+        let mut src = Surface::new(320, 180).unwrap();
+        for (i, b) in src.data_mut().iter_mut().enumerate() {
+            *b = if i % 4 == 3 { 255 } else { (i * 37) as u8 };
+        }
+        src.mark_dirty();
+        let original = src.data().to_vec();
+        let crop = CropRect { x: 13, y: 19, w: 320, h: 180 };
+        let mut preview = Preview::new(&src);
+        let start = Pt::new(43.5, 67.);
+        let end = Pt::new(210., 158.);
+        let color = PRESET_COLORS[0];
+        for ann in [
+            Annotation::Highlighter { points: vec![start, end], color, width: 33. },
+            Annotation::Arrow { start: end, end: start, color, width: 40. },
+            Annotation::Blur { start, end, radius: 8 },
+            Annotation::Mosaic { start, end, block: 7 },
+            Annotation::Brush { points: vec![Pt::new(329., 23.)], color, width: 8. },
+        ] {
+            let mut expected = src.clone_surface();
+            draw_annotation(&mut expected, &ann, -13., -19., "Sans");
+            let actual = preview.draw(&src, &ann, crop, "Sans");
+            assert!(actual.data() == expected.data(), "stale pixels after {ann:?}");
+            assert!(src.data() == original);
+        }
+    }
 
     #[test]
     fn undo_redo_and_crop_work() {

@@ -3,6 +3,103 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::ffi::{Surface, decode_with_gdk_pixbuf};
+use crate::theme::Rgba;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedState {
+    pub color: Option<Rgba>,
+    pub stroke_width: Option<f64>,
+    pub font_size: Option<f64>,
+    pub filled: Option<bool>,
+    pub last_save_dir: Option<PathBuf>,
+}
+
+fn state_file_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("sima").join("state"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache").join("sima").join("state"))
+}
+
+pub fn load_state() -> SavedState {
+    let Some(path) = state_file_path() else {
+        return SavedState::default();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return SavedState::default();
+    };
+    parse_state(&text)
+}
+
+pub fn save_state(st: &SavedState) {
+    let Some(path) = state_file_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format_state(st));
+}
+
+fn parse_state(text: &str) -> SavedState {
+    let mut st = SavedState::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "color" => {
+                let parts: Vec<u8> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if parts.len() == 3 {
+                    st.color = Some(Rgba::rgb(parts[0], parts[1], parts[2]));
+                }
+            }
+            "stroke_width" => {
+                if let Ok(w) = v.parse::<f64>()
+                    && w.is_finite()
+                {
+                    st.stroke_width = Some(w);
+                }
+            }
+            "font_size" => {
+                if let Ok(s) = v.parse::<f64>()
+                    && s.is_finite()
+                {
+                    st.font_size = Some(s);
+                }
+            }
+            "filled" => st.filled = Some(v == "1" || v == "true"),
+            "last_save_dir" if !v.is_empty() => st.last_save_dir = Some(PathBuf::from(v)),
+            _ => {}
+        }
+    }
+    st
+}
+
+fn format_state(st: &SavedState) -> String {
+    let mut out = String::new();
+    if let Some(c) = st.color {
+        out.push_str(&format!("color={},{},{}\n", c.0, c.1, c.2));
+    }
+    if let Some(w) = st.stroke_width {
+        out.push_str(&format!("stroke_width={}\n", w.round() as u32));
+    }
+    if let Some(s) = st.font_size {
+        out.push_str(&format!("font_size={}\n", s.round() as u32));
+    }
+    if let Some(f) = st.filled {
+        out.push_str(&format!("filled={}\n", if f { 1 } else { 0 }));
+    }
+    if let Some(dir) = st.last_save_dir.as_ref() {
+        let s = dir.to_string_lossy();
+        if !s.contains('\n') && !s.is_empty() {
+            out.push_str(&format!("last_save_dir={s}\n"));
+        }
+    }
+    out
+}
 
 /// Load image from file path, stdin ("-"), or Wayland clipboard (`None`).
 pub fn load_image(filename: Option<&str>) -> Result<(Surface, String), String> {
@@ -38,7 +135,7 @@ fn decode_reader(mut input: impl Read) -> Result<Surface, String> {
     let mut magic = [0; 2];
     input.read_exact(&mut magic).map_err(|e| format!("图片数据为空或不完整: {e}"))?;
     if &magic == b"P6" {
-        return decode_ppm_p6(BufReader::new(input));
+        return decode_ppm_p6(BufReader::with_capacity(128 * 1024, input));
     }
     let mut bytes = magic.to_vec();
     input.read_to_end(&mut bytes).map_err(|e| format!("读取图片失败: {e}"))?;
@@ -90,11 +187,8 @@ fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, String> {
     for y in 0..h as usize {
         input.read_exact(&mut srow).map_err(|_| "PPM 像素数据截断")?;
         let drow = &mut dst[y * stride..y * stride + w * 4];
-        for x in 0..w {
-            drow[x * 4] = srow[x * 3 + 2];     // B
-            drow[x * 4 + 1] = srow[x * 3 + 1]; // G
-            drow[x * 4 + 2] = srow[x * 3];     // R
-            drow[x * 4 + 3] = 255;             // A
+        for (dst, &[r, g, b]) in drow.as_chunks_mut::<4>().0.iter_mut().zip(srow.as_chunks::<3>().0) {
+            *dst = [b, g, r, 255];
         }
     }
     surf.mark_dirty();
@@ -214,4 +308,43 @@ fn ensure_png_ext(mut p: PathBuf) -> PathBuf {
         p.set_extension("png");
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_state_roundtrip() {
+        let st = SavedState {
+            color: Some(Rgba::rgb(250, 114, 152)),
+            stroke_width: Some(12.0),
+            font_size: Some(32.0),
+            filled: Some(true),
+            last_save_dir: Some(PathBuf::from("/tmp/shots")),
+        };
+        let parsed = parse_state(&format_state(&st));
+        assert_eq!(parsed, st);
+    }
+
+    #[test]
+    fn streams_ppm_with_comments_and_binary_whitespace() {
+        let input = b"P6\n# comment\n1 2\n255\n\x20\x0a\x23\x01\x02\x03";
+        let surf = decode_reader(&input[..]).unwrap();
+        assert_eq!(surf.data(), &[35, 10, 32, 255, 3, 2, 1, 255]);
+        assert!(decode_reader(&input[..input.len() - 1]).is_err());
+        assert!(decode_reader(&b"P6\n4294967297 1\n255\nabc"[..]).is_err());
+    }
+
+    #[test]
+    fn png_round_trip_preserves_alpha_and_opaque_pixels() {
+        for alpha in [128, 255] {
+            let mut src = Surface::new(1, 1).unwrap();
+            src.data_mut().copy_from_slice(&[0, alpha, 0, alpha]);
+            src.mark_dirty();
+            let png = src.to_png_bytes().unwrap();
+            let decoded = decode_reader(&png[..]).unwrap();
+            assert_eq!(src.data(), decoded.data());
+        }
+    }
 }

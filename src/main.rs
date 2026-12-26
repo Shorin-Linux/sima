@@ -92,6 +92,11 @@ struct TextEdit {
     with_bg: bool,
 }
 
+struct ToolbarCache {
+    key: (f64, f64, bool, bool),
+    layout: Rc<ToolbarLayout>,
+}
+
 struct App {
     cfg: Config,
     title_base: String,
@@ -103,6 +108,7 @@ struct App {
     cached_cropped: Option<Surface>,
     preview: Option<Preview>,
     show_toolbar: bool,
+    toolbar_cache: Option<ToolbarCache>,
     context_menu: Option<ContextMenu>,
 
     // Pointer & interaction state
@@ -120,6 +126,7 @@ struct App {
 
     // Save path state & async native file chooser
     saved_path: Option<PathBuf>,
+    last_save_dir: Option<PathBuf>,
     save_dialog_rx: Option<Receiver<SaveDialogMsg>>,
     has_copied: bool,
 
@@ -133,10 +140,24 @@ struct App {
 impl App {
     fn new(cfg: Config, base: Surface, title_base: String) -> Self {
         let initial_tool = cfg.initial_tool;
+        let mut canvas = Canvas::new(base, initial_tool);
+        let cached = io::load_state();
+        if let Some(c) = cached.color {
+            canvas.color = c;
+        }
+        if let Some(w) = cached.stroke_width {
+            canvas.stroke_width = w.clamp(MIN_STROKE, MAX_STROKE);
+        }
+        if let Some(s) = cached.font_size {
+            canvas.font_size = s.clamp(MIN_FONT, MAX_FONT);
+        }
+        if let Some(f) = cached.filled {
+            canvas.filled = f;
+        }
         Self {
             cfg,
             title_base,
-            canvas: Canvas::new(base, initial_tool),
+            canvas,
             text_edit: None,
             theme: Theme::load(),
             view: View::new(),
@@ -144,6 +165,7 @@ impl App {
             cached_cropped: None,
             preview: None,
             show_toolbar: true,
+            toolbar_cache: None,
             context_menu: None,
             pointer: None,
             left_down: false,
@@ -157,6 +179,7 @@ impl App {
             dragging_ann: None,
             drag_has_moved: false,
             saved_path: None,
+            last_save_dir: cached.last_save_dir,
             save_dialog_rx: None,
             has_copied: false,
             toast: None,
@@ -164,6 +187,16 @@ impl App {
             dirty: true,
             should_exit: false,
         }
+    }
+
+    fn persist_state(&self) {
+        io::save_state(&io::SavedState {
+            color: Some(self.canvas.color),
+            stroke_width: Some(self.canvas.stroke_width),
+            font_size: Some(self.canvas.font_size),
+            filled: Some(self.canvas.filled),
+            last_save_dir: self.last_save_dir.clone(),
+        });
     }
 
     fn invalidate_cache(&mut self) {
@@ -190,11 +223,11 @@ impl App {
         self.dirty = true;
     }
 
-    fn bottom_reserve(&self, win_w: f64, win_h: f64) -> f64 {
+    fn bottom_reserve(&mut self, win_w: f64, win_h: f64) -> f64 {
         if !self.show_toolbar {
             return 18.0;
         }
-        let layout = ToolbarLayout::build(win_w, win_h, self.canvas.can_undo(), self.canvas.can_redo());
+        let layout = self.toolbar(win_w, win_h);
         layout.bar_h + 26.0
     }
 
@@ -219,8 +252,17 @@ impl App {
         Pt::new(img.x + self.canvas.crop.x as f64, img.y + self.canvas.crop.y as f64)
     }
 
-    fn toolbar(&self, win_w: f64, win_h: f64) -> ToolbarLayout {
-        ToolbarLayout::build(win_w, win_h, self.canvas.can_undo(), self.canvas.can_redo())
+    // Motion, cursor hit-testing and rendering all use the same geometry.
+    fn toolbar(&mut self, win_w: f64, win_h: f64) -> Rc<ToolbarLayout> {
+        let undo = self.canvas.can_undo();
+        let redo = self.canvas.can_redo();
+        let key = (win_w, win_h, undo, redo);
+        if let Some(cache) = &self.toolbar_cache && cache.key == key {
+            return Rc::clone(&cache.layout);
+        }
+        let layout = Rc::new(ToolbarLayout::build(win_w, win_h, undo, redo));
+        self.toolbar_cache = Some(ToolbarCache { key, layout: Rc::clone(&layout) });
+        layout
     }
 
     fn adjust_size(&mut self, delta: f64) {
@@ -260,13 +302,10 @@ impl App {
                 }
                 self.show_toast(format!("字号 {}px", val as u32));
             }
-        } else {
-            if (self.canvas.stroke_width - val).abs() > 0.1 {
-                self.canvas.stroke_width = val;
-                self.show_toast(format!("画笔粗细 {}px", val as u32));
-            }
+        } else if (self.canvas.stroke_width - val).abs() > 0.1 {
+            self.canvas.stroke_width = val;
+            self.show_toast(format!("画笔粗细 {}px", val as u32));
         }
-        self.dirty = true;
     }
 
     fn update_hover_dirty(&mut self, x: f64, y: f64, ww: f64, wh: f64) {
@@ -390,6 +429,11 @@ impl App {
         match io::save_surface(surf, path) {
             Ok(()) => {
                 self.saved_path = Some(path.to_owned());
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    self.last_save_dir = Some(parent.to_path_buf());
+                }
                 let display = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -428,7 +472,17 @@ impl App {
         let default_path = self
             .saved_path
             .clone()
-            .unwrap_or_else(|| resolve_output_path(self.cfg.output_filename.as_deref()));
+            .unwrap_or_else(|| {
+                let resolved = resolve_output_path(self.cfg.output_filename.as_deref());
+                if self.cfg.output_filename.is_none()
+                    && let Some(dir) = self.last_save_dir.as_ref()
+                    && dir.is_dir()
+                    && let Some(name) = resolved.file_name()
+                {
+                    return dir.join(name);
+                }
+                resolved
+            });
 
         let (tx, rx) = mpsc::channel();
         self.save_dialog_rx = Some(rx);
@@ -468,7 +522,7 @@ impl App {
         }
     }
 
-    fn compute_cursor(&self, win_w: f64, win_h: f64) -> CursorShape {
+    fn compute_cursor(&mut self, win_w: f64, win_h: f64) -> CursorShape {
         if self.panning || self.dragging_slider {
             return CursorShape::Grabbing;
         }
@@ -740,6 +794,7 @@ impl App {
             if let Some(it) = tb.hit(px, py) {
                 if it.action == UiAction::SizeSlider {
                     self.dragging_slider = true;
+                    self.dirty = true;
                     self.update_slider_from_x(px, ww, wh);
                 } else if it.enabled {
                     self.handle_toolbar_action(it.action, win);
@@ -1364,4 +1419,83 @@ fn main() {
     }
 
     app.copy_on_exit_if_needed(&mut win);
+    app.persist_state();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_cache_tracks_resize_and_history() {
+        let mut app = App::new(Config::default(), Surface::new(64, 64).unwrap(), String::new());
+        let first = app.toolbar(800., 600.);
+        assert!(Rc::ptr_eq(&first, &app.toolbar(800., 600.)));
+        let resized = app.toolbar(1400., 600.);
+        assert!(!Rc::ptr_eq(&first, &resized));
+        app.canvas.push_undo();
+        let updated = app.toolbar(1400., 600.);
+        assert!(updated.items.iter().any(|it| it.action == UiAction::Undo && it.enabled));
+        assert!(app.canvas.undo());
+        let undone = app.toolbar(1400., 600.);
+        assert!(undone.items.iter().any(|it| it.action == UiAction::Redo && it.enabled));
+    }
+
+    #[test]
+    fn exports_match_full_render_across_layer_changes_and_undo() {
+        let mut app = App::new(Config::default(), Surface::new(64, 64).unwrap(), String::new());
+        let assert_render = |app: &mut App| {
+            let font = &app.theme.font_family;
+            let actual = app.canvas.committed(&mut app.cached_cropped, font);
+            let expected = app.canvas.render_cropped(font);
+            assert!(actual.data() == expected.data());
+        };
+        assert_render(&mut app);
+        assert!(app.cached_cropped.is_none());
+        let start = Pt::new(3., 4.);
+        let end = Pt::new(52., 60.);
+        for ann in [
+            Annotation::Brush { points: vec![start, end], color: PRESET_COLORS[0], width: 4. },
+            Annotation::Blur { start, end, radius: 3 },
+            Annotation::Mosaic { start, end, block: 5 },
+        ] {
+            app.canvas.active = Some(ann);
+            app.left_down = true;
+            app.on_left_release(800., 600.);
+            assert_render(&mut app);
+        }
+        app.do_undo(800., 600.);
+        assert_render(&mut app);
+        app.do_redo(800., 600.);
+        assert_render(&mut app);
+    }
+
+    #[test]
+    fn selection_preserves_redo_and_drag_creates_one_independent_snapshot() {
+        let mut app = App::new(Config::default(), Surface::new(64, 64).unwrap(), String::new());
+        let pos = Pt::new(20., 20.);
+        for _ in 0..2 {
+            app.canvas.active = Some(Annotation::Brush {
+                points: vec![pos],
+                color: PRESET_COLORS[0],
+                width: 4.,
+            });
+            app.canvas.commit_active();
+        }
+        assert!(app.canvas.undo());
+        let original = app.canvas.annotations[0].clone();
+        app.canvas.selected = Some(0);
+        app.dragging_ann = Some((0, pos));
+        app.on_left_drag(20., 20.);
+        assert!(app.canvas.can_redo());
+        app.on_left_drag(21., 21.);
+        app.on_left_drag(25., 30.);
+        assert!(!app.canvas.can_redo());
+        assert!(!Rc::ptr_eq(&original, &app.canvas.annotations[0]));
+        assert!(app.canvas.undo());
+        assert!(Rc::ptr_eq(&original, &app.canvas.annotations[0]));
+        assert!(app.canvas.redo());
+        let Annotation::Brush { points, .. } = &*app.canvas.annotations[0] else { panic!() };
+        assert_eq!(points, &[Pt::new(25., 30.)]);
+    }
 }
