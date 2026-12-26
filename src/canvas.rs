@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use crate::ffi::{Context, Surface, measure_text_standalone};
 use crate::theme::Rgba;
 
@@ -248,9 +250,9 @@ impl Annotation {
     }
 }
 
-#[derive(Clone)]
+// Snapshots share committed strokes and text. Only a moved annotation is copied.
 struct Snapshot {
-    annotations: Vec<Annotation>,
+    annotations: Vec<Rc<Annotation>>,
     crop: CropRect,
     next_marker: u32,
 }
@@ -270,7 +272,7 @@ pub const PRESET_COLORS: [Rgba; 7] = [
 pub struct Canvas {
     pub base: Surface,
     pub crop: CropRect,
-    pub annotations: Vec<Annotation>,
+    pub annotations: Vec<Rc<Annotation>>,
     pub active: Option<Annotation>,
     pub pending_crop: Option<(Pt, Pt)>,
     pub selected: Option<usize>,
@@ -282,7 +284,6 @@ pub struct Canvas {
     pub next_marker: u32,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
-    pub dirty_version: u64,
 }
 
 impl Canvas {
@@ -303,7 +304,6 @@ impl Canvas {
             next_marker: 1,
             undo: Vec::new(),
             redo: Vec::new(),
-            dirty_version: 1,
         }
     }
 
@@ -339,7 +339,6 @@ impl Canvas {
             next_marker: std::mem::replace(&mut self.next_marker, prev.next_marker),
         });
         self.selected = None;
-        self.dirty_version += 1;
         true
     }
 
@@ -351,7 +350,6 @@ impl Canvas {
             next_marker: std::mem::replace(&mut self.next_marker, next.next_marker),
         });
         self.selected = None;
-        self.dirty_version += 1;
         true
     }
 
@@ -370,8 +368,7 @@ impl Canvas {
             };
             if keep {
                 self.push_undo();
-                self.annotations.push(ann);
-                self.dirty_version += 1;
+                self.annotations.push(Rc::new(ann));
             }
         }
     }
@@ -385,7 +382,6 @@ impl Canvas {
             self.push_undo();
             self.crop = new_crop;
             self.selected = None;
-            self.dirty_version += 1;
             return true;
         }
         false
@@ -396,7 +392,6 @@ impl Canvas {
         if idx < self.annotations.len() {
             self.push_undo();
             self.annotations.remove(idx);
-            self.dirty_version += 1;
             return true;
         }
         false
@@ -409,6 +404,14 @@ impl Canvas {
             }
         }
         None
+    }
+
+    /// The unmodified image is already a valid full-resolution render.
+    pub fn committed<'a>(&'a self, cache: &'a mut Option<Surface>, font: &str) -> &'a Surface {
+        if self.annotations.is_empty() && self.crop == CropRect::full(self.base.width(), self.base.height()) {
+            return &self.base;
+        }
+        cache.get_or_insert_with(|| self.render_cropped(font))
     }
 
     /// Render the cropped image + committed annotations into a full-res Cairo Surface.
@@ -434,6 +437,44 @@ impl Canvas {
             draw_annotation(&mut surf, ann, ox, oy, font_family);
         }
         surf
+    }
+}
+
+/// One scratch image per drag. Never paint a preview into the export cache.
+pub struct Preview {
+    image: Surface,
+    damage: Option<(usize, usize, usize, usize)>,
+}
+
+impl Preview {
+    pub fn new(source: &Surface) -> Self {
+        Self { image: source.clone_surface(), damage: None }
+    }
+
+    pub fn draw(&mut self, source: &Surface, active: &Annotation, crop: CropRect, font: &str) -> &Surface {
+        // Restore only the last preview's footprint, including antialiased edges.
+        if let Some((x0, y0, x1, y1)) = self.damage {
+            let src = source.data();
+            let stride = source.stride();
+            debug_assert_eq!(self.image.stride(), stride);
+            let dst = self.image.data_mut();
+            for y in y0..y1 {
+                let range = y * stride + x0 * 4..y * stride + x1 * 4;
+                dst[range.clone()].copy_from_slice(&src[range]);
+            }
+            self.image.mark_dirty();
+        }
+        let (ox, oy) = (-(crop.x as f64), -(crop.y as f64));
+        let (x0, y0, x1, y1) = active.bounds(font);
+        // Hit-test bounds omit the wide highlighter stroke and arrow wings.
+        let pad = match active {
+            Annotation::Highlighter { width, .. } => (width * 1.75).max(8.0),
+            Annotation::Arrow { width, .. } => (width * 2.0).max(16.0),
+            _ => 0.0,
+        } + 2.0;
+        self.damage = clamp_region(source, x0 + ox - pad, y0 + oy - pad, x1 + ox + pad, y1 + oy + pad);
+        draw_annotation(&mut self.image, active, ox, oy, font);
+        &self.image
     }
 }
 
@@ -681,62 +722,60 @@ fn apply_box_blur(surf: &mut Surface, x0: f64, y0: f64, x1: f64, y1: f64, radius
     let r = (radius as usize).clamp(1, 24);
     let data = surf.data_mut();
 
-    let mut buf = vec![0u8; rw * rh * 4];
-    for y in 0..rh {
-        let s = (ry0 + y) * stride + rx0 * 4;
-        let d = y * rw * 4;
-        buf[d..d + rw * 4].copy_from_slice(&data[s..s + rw * 4]);
-    }
-    let mut tmp = vec![0u8; rw * rh * 4];
-
+    // Keep only the horizontally filtered rows still needed by the vertical
+    // window. Each source row is read before its pixels are overwritten.
+    let window = 2 * r + 1;
+    let mut rows = vec![[0u8; 4]; rw * window];
+    let mut columns = vec![[0u32; 4]; rw];
     for _ in 0..2 {
-        for y in 0..rh {
-            let row = y * rw * 4;
-            for x in 0..rw {
-                let xs = x.saturating_sub(r);
-                let xe = (x + r + 1).min(rw);
-                let cnt = (xe - xs) as u32;
-                let (mut s0, mut s1, mut s2, mut s3) = (0u32, 0u32, 0u32, 0u32);
-                for k in xs..xe {
-                    let i = row + k * 4;
-                    s0 += buf[i] as u32;
-                    s1 += buf[i + 1] as u32;
-                    s2 += buf[i + 2] as u32;
-                    s3 += buf[i + 3] as u32;
+        columns.fill([0; 4]);
+        for next_y in 0..rh + r {
+            let slot = (next_y % window) * rw;
+            let row = &mut rows[slot..slot + rw];
+            if next_y >= window {
+                for (sum, pixel) in columns.iter_mut().zip(row.iter()) {
+                    for c in 0..4 {
+                        sum[c] -= pixel[c] as u32;
+                    }
                 }
-                let o = row + x * 4;
-                tmp[o] = (s0 / cnt) as u8;
-                tmp[o + 1] = (s1 / cnt) as u8;
-                tmp[o + 2] = (s2 / cnt) as u8;
-                tmp[o + 3] = (s3 / cnt) as u8;
+            }
+            if next_y < rh {
+                let start = (ry0 + next_y) * stride + rx0 * 4;
+                let src = &data[start..start + rw * 4];
+                let mut sum = [0u32; 4];
+                for next_x in 0..rw + r {
+                    if next_x >= window {
+                        let i = (next_x - window) * 4;
+                        for c in 0..4 {
+                            sum[c] -= src[i + c] as u32;
+                        }
+                    }
+                    if next_x < rw {
+                        for c in 0..4 {
+                            sum[c] += src[next_x * 4 + c] as u32;
+                        }
+                    }
+                    if next_x >= r {
+                        let x = next_x - r;
+                        let count = ((next_x + 1).min(rw) - x.saturating_sub(r)) as u32;
+                        // Truncate after each axis, exactly as in the two-pass box filter.
+                        row[x] = sum.map(|v| (v / count) as u8);
+                        for c in 0..4 {
+                            columns[x][c] += row[x][c] as u32;
+                        }
+                    }
+                }
+            }
+            if next_y >= r {
+                let y = next_y - r;
+                let count = ((next_y + 1).min(rh) - y.saturating_sub(r)) as u32;
+                let start = (ry0 + y) * stride + rx0 * 4;
+                let dst = &mut data[start..start + rw * 4];
+                for (pixel, sum) in dst.chunks_exact_mut(4).zip(&columns) {
+                    pixel.copy_from_slice(&sum.map(|v| (v / count) as u8));
+                }
             }
         }
-        for x in 0..rw {
-            for y in 0..rh {
-                let ys = y.saturating_sub(r);
-                let ye = (y + r + 1).min(rh);
-                let cnt = (ye - ys) as u32;
-                let (mut s0, mut s1, mut s2, mut s3) = (0u32, 0u32, 0u32, 0u32);
-                for k in ys..ye {
-                    let i = (k * rw + x) * 4;
-                    s0 += tmp[i] as u32;
-                    s1 += tmp[i + 1] as u32;
-                    s2 += tmp[i + 2] as u32;
-                    s3 += tmp[i + 3] as u32;
-                }
-                let o = (y * rw + x) * 4;
-                buf[o] = (s0 / cnt) as u8;
-                buf[o + 1] = (s1 / cnt) as u8;
-                buf[o + 2] = (s2 / cnt) as u8;
-                buf[o + 3] = (s3 / cnt) as u8;
-            }
-        }
-    }
-
-    for y in 0..rh {
-        let s = y * rw * 4;
-        let d = (ry0 + y) * stride + rx0 * 4;
-        data[d..d + rw * 4].copy_from_slice(&buf[s..s + rw * 4]);
     }
     surf.mark_dirty();
 }

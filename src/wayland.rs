@@ -1,8 +1,10 @@
+use std::io::ErrorKind;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use wayland_backend::client::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_surface,
@@ -74,13 +76,11 @@ pub enum WlEvent {
 }
 
 struct ShmSlot {
-    _fd: OwnedFd,
     ptr: *mut u8,
     size: usize,
     width: u32,
     height: u32,
     stride: u32,
-    pool: wl_shm_pool::WlShmPool,
     buffer: wl_buffer::WlBuffer,
     busy: Arc<AtomicBool>,
 }
@@ -94,8 +94,10 @@ impl ShmSlot {
     ) -> Result<Self, String> {
         let width = width.max(1);
         let height = height.max(1);
-        let stride = width * 4;
-        let size = (stride as usize) * (height as usize);
+        let stride = width.checked_mul(4).ok_or("SHM 行宽溢出")?;
+        let size = stride.checked_mul(height)
+            .filter(|&n| n <= i32::MAX as u32)
+            .ok_or("SHM 缓冲区过大")? as usize;
         let fd = unsafe {
             let raw = libc::memfd_create(c"sima-shm".as_ptr(), libc::MFD_CLOEXEC);
             if raw < 0 {
@@ -131,14 +133,14 @@ impl ShmSlot {
             qh,
             busy.clone(),
         );
+        // wl_buffer retains the pool, and mmap stays valid after fd is closed.
+        pool.destroy();
         Ok(Self {
-            _fd: fd,
             ptr: ptr.cast(),
             size,
             width,
             height,
             stride,
-            pool,
             buffer,
             busy,
         })
@@ -148,7 +150,6 @@ impl ShmSlot {
 impl Drop for ShmSlot {
     fn drop(&mut self) {
         self.buffer.destroy();
-        self.pool.destroy();
         unsafe {
             libc::munmap(self.ptr.cast(), self.size);
         }
@@ -352,8 +353,20 @@ impl WaylandWindow {
         self.state.height
     }
 
+    fn available_slot(&self) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            slot.as_ref().is_none_or(|s| !s.busy.load(Ordering::Acquire))
+        })
+    }
+
     pub fn can_present(&self) -> bool {
-        !self.state.frame_pending
+        !self.state.frame_pending && self.available_slot().is_some()
+    }
+
+    fn buffer_size(&self) -> Result<(u32, u32), String> {
+        let scale = self.state.scale.max(1) as u32;
+        let physical = |n: u32| n.max(1).checked_mul(scale).ok_or("Wayland 窗口尺寸溢出");
+        Ok((physical(self.width())?, physical(self.height())?))
     }
 
 
@@ -420,20 +433,12 @@ impl WaylandWindow {
         let logical_w = self.state.width.max(1);
         let logical_h = self.state.height.max(1);
         let scale = self.state.scale.max(1);
-        let phys_w = logical_w * (scale as u32);
-        let phys_h = logical_h * (scale as u32);
+        let (phys_w, phys_h) = self.buffer_size()?;
 
         let shm = self.state.shm.as_ref().ok_or("缺少 wl_shm")?;
 
         // Never overwrite a buffer still held by the compositor.
-        let idx = match self
-            .slots
-            .iter()
-            .position(|slot| slot.as_ref().is_none_or(|s| !s.busy.load(Ordering::Acquire)))
-        {
-            Some(i) => i,
-            None => return Ok(()),
-        };
+        let idx = self.available_slot().ok_or("没有可用的 SHM 缓冲区")?;
 
         let needs_alloc = self.slots[idx]
             .as_ref()
@@ -475,34 +480,56 @@ impl WaylandWindow {
 
     /// Poll for Wayland events, blocking up to `timeout_ms` (`-1` = wait forever, `0` = non-blocking).
     pub fn poll_events(&mut self, timeout_ms: i32) -> Result<Vec<WlEvent>, String> {
-        let _ = self.conn.flush();
-        self.queue
+        let dispatched = self.queue
             .dispatch_pending(&mut self.state)
             .map_err(|e| format!("Wayland 事件分发错误: {e}"))?;
-
-        if !self.state.events.is_empty() || timeout_ms == 0 {
-            return Ok(std::mem::take(&mut self.state.events));
+        let mut interest = libc::POLLIN;
+        match self.conn.flush() {
+            Ok(()) => {}
+            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => interest |= libc::POLLOUT,
+            Err(e) => return Err(format!("Wayland 写入失败: {e}")),
         }
 
-        if let Some(guard) = self.queue.prepare_read() {
-            let fd = guard.connection_fd().as_raw_fd();
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let _ = guard.read();
-            } else {
-                drop(guard);
+        // Frame callbacks and buffer releases don't produce WlEvents, but
+        // either can unblock a pending redraw. Never sleep through them.
+        if dispatched == 0 && self.state.events.is_empty() && timeout_ms != 0 {
+            if let Some(guard) = self.queue.prepare_read() {
+                let mut pfd = libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: interest,
+                    revents: 0,
+                };
+                let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if ret < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != ErrorKind::Interrupted {
+                        return Err(format!("Wayland poll 失败: {err}"));
+                    }
+                } else if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    return Err("Wayland 连接已断开".into());
+                } else if pfd.revents & libc::POLLIN != 0 {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(format!("Wayland 读取失败: {e}")),
+                    }
+                }
+            }
+            self.queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|e| format!("Wayland 事件分发错误: {e}"))?;
+        }
+
+        // After shrinking a window, even rarely used slots must let go of
+        // their old mappings as soon as the compositor releases them.
+        let size = self.buffer_size()?;
+        for slot in &mut self.slots {
+            if let Some(s) = slot
+                && (s.width, s.height) != size && !s.busy.load(Ordering::Acquire)
+            {
+                *slot = None;
             }
         }
-
-        self.queue
-            .dispatch_pending(&mut self.state)
-            .map_err(|e| format!("Wayland 事件分发错误: {e}"))?;
-
         Ok(std::mem::take(&mut self.state.events))
     }
 }

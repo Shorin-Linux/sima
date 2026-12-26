@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -8,19 +8,12 @@ use crate::ffi::{Surface, decode_with_gdk_pixbuf};
 pub fn load_image(filename: Option<&str>) -> Result<(Surface, String), String> {
     match filename {
         Some("-") => {
-            let mut buf = Vec::new();
-            std::io::stdin()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("读取标准输入失败: {e}"))?;
-            if buf.is_empty() {
-                return Err("标准输入为空，未收到图片数据".into());
-            }
-            let surf = decode_bytes(&buf)?;
+            let surf = decode_reader(std::io::stdin().lock())?;
             Ok((surf, "stdin".into()))
         }
         Some(path) => {
-            let bytes = std::fs::read(path).map_err(|e| format!("无法打开 '{path}': {e}"))?;
-            let surf = decode_bytes(&bytes)?;
+            let file = std::fs::File::open(path).map_err(|e| format!("无法打开 '{path}': {e}"))?;
+            let surf = decode_reader(file)?;
             let name = Path::new(path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -35,58 +28,67 @@ pub fn load_image(filename: Option<&str>) -> Result<(Surface, String), String> {
             if !out.status.success() || out.stdout.is_empty() {
                 return Err("剪贴板中没有图片（可传入文件路径或通过管道输入，如 grim -t ppm - | sima -f -）".into());
             }
-            let surf = decode_bytes(&out.stdout)?;
+            let surf = Surface::from_png_bytes(&out.stdout)?;
             Ok((surf, "剪贴板".into()))
         }
     }
 }
 
-fn decode_bytes(bytes: &[u8]) -> Result<Surface, String> {
-    if bytes.starts_with(b"P6") {
-        return decode_ppm_p6(bytes);
+fn decode_reader(mut input: impl Read) -> Result<Surface, String> {
+    let mut magic = [0; 2];
+    input.read_exact(&mut magic).map_err(|e| format!("图片数据为空或不完整: {e}"))?;
+    if &magic == b"P6" {
+        return decode_ppm_p6(BufReader::new(input));
     }
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Surface::from_png_bytes(bytes);
+    let mut bytes = magic.to_vec();
+    input.read_to_end(&mut bytes).map_err(|e| format!("读取图片失败: {e}"))?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Surface::from_png_bytes(&bytes);
     }
-    decode_with_gdk_pixbuf(bytes)
+    decode_with_gdk_pixbuf(&bytes)
 }
 
-/// Zero-dependency ultra-fast binary PPM (P6) decoder straight into Cairo ARGB32 (BGRA).
-fn decode_ppm_p6(bytes: &[u8]) -> Result<Surface, String> {
-    let mut i = 2usize;
-    let mut next_token = || -> Option<usize> {
-        while i < bytes.len() {
-            if bytes[i] == b'#' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            } else if bytes[i].is_ascii_whitespace() {
-                i += 1;
-            } else {
-                break;
+// Consume exactly one delimiter after maxval: the first pixel may itself be whitespace.
+fn ppm_number(input: &mut impl Read) -> Result<u32, String> {
+    let mut value: Option<u32> = None;
+    let mut comment = false;
+    loop {
+        let mut byte = [0];
+        input.read_exact(&mut byte).map_err(|_| "PPM 文件头截断")?;
+        let b = byte[0];
+        if comment {
+            comment = b != b'\n';
+        } else if b == b'#' && value.is_none() {
+            comment = true;
+        } else if b.is_ascii_whitespace() {
+            if let Some(n) = value {
+                return Ok(n);
             }
+        } else if b.is_ascii_digit() {
+            value = Some(value.unwrap_or(0).checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as u32))
+                .ok_or("PPM 数值溢出")?);
+        } else {
+            return Err("无效的 PPM 文件头".into());
         }
-        let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'#' {
-            i += 1;
-        }
-        std::str::from_utf8(&bytes[start..i]).ok()?.parse().ok()
-    };
-    let w = next_token().ok_or("无效的 PPM 宽度")?;
-    let h = next_token().ok_or("无效的 PPM 高度")?;
-    let maxv = next_token().ok_or("无效的 PPM 最大值")?;
+    }
+}
+
+/// Stream grim's binary PPM (P6) directly into Cairo, retaining only one RGB row.
+fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, String> {
+    let w = ppm_number(&mut input)?;
+    let h = ppm_number(&mut input)?;
+    let maxv = ppm_number(&mut input)?;
     if maxv != 255 || w == 0 || h == 0 {
         return Err("仅支持 8-bit P6 PPM".into());
     }
-    if i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let raw = bytes.get(i..i + w * h * 3).ok_or("PPM 像素数据截断")?;
-    let mut surf = Surface::new(w as u32, h as u32)?;
+    let mut surf = Surface::new(w, h)?;
+    let w = w as usize;
     let stride = surf.stride();
     let dst = surf.data_mut();
-    for y in 0..h {
-        let srow = &raw[y * w * 3..(y + 1) * w * 3];
+    let mut srow = vec![0; w * 3];
+    for y in 0..h as usize {
+        input.read_exact(&mut srow).map_err(|_| "PPM 像素数据截断")?;
         let drow = &mut dst[y * stride..y * stride + w * 4];
         for x in 0..w {
             drow[x * 4] = srow[x * 3 + 2];     // B
@@ -130,12 +132,10 @@ pub fn copy_surface(surf: &Surface, copy_cmd: Option<&str>) -> Result<(), String
             .spawn()
             .map_err(|e| format!("无法调用 wl-copy: {e}"))?
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&png)
-            .map_err(|e| format!("写入剪贴板失败: {e}"))?;
-    }
+    // Close stdin before waiting and reap even if the command closed its pipe early.
+    let written = child.stdin.take().unwrap().write_all(&png);
     let status = child.wait().map_err(|e| format!("等待复制命令失败: {e}"))?;
+    written.map_err(|e| format!("写入剪贴板失败: {e}"))?;
     if !status.success() {
         return Err(format!("复制命令退出码异常: {status}"));
     }
@@ -146,11 +146,17 @@ pub fn notify(disabled: bool, summary: &str, body: &str) {
     if disabled {
         return;
     }
-    let _ = Command::new("notify-send")
+    if let Ok(mut child) = Command::new("notify-send")
         .args(["-a", "sima", "-t", "2000", summary, body])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        // Keep notification delivery asynchronous without leaving a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 /// Open a native save-file dialog (`zenity` GTK4 or `kdialog` fallback).

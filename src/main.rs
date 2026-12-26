@@ -6,11 +6,12 @@ mod theme;
 mod ui;
 mod wayland;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use canvas::{Annotation, Canvas, PRESET_COLORS, Pt, Tool, draw_annotation, snap_angle, snap_square};
+use canvas::{Annotation, Canvas, PRESET_COLORS, Preview, Pt, Tool, draw_annotation, snap_angle, snap_square};
 use cli::{Config, ParseResult, parse_args, resolve_output_path};
 use ffi::{Context, Surface};
 use theme::{Rgba, Theme};
@@ -100,6 +101,7 @@ struct App {
     view: View,
     last_win_size: Option<(f64, f64)>,
     cached_cropped: Option<Surface>,
+    preview: Option<Preview>,
     show_toolbar: bool,
     context_menu: Option<ContextMenu>,
 
@@ -114,11 +116,12 @@ struct App {
     last_hover_action: Option<UiAction>,
     last_menu_hover: Option<MenuAction>,
     dragging_ann: Option<(usize, Pt)>,
-    drag_start_base: Option<Pt>,
+    drag_has_moved: bool,
 
     // Save path state & async native file chooser
     saved_path: Option<PathBuf>,
     save_dialog_rx: Option<Receiver<SaveDialogMsg>>,
+    has_copied: bool,
 
     // Toast & lifecycle
     toast: Option<(String, Instant)>,
@@ -139,6 +142,7 @@ impl App {
             view: View::new(),
             last_win_size: None,
             cached_cropped: None,
+            preview: None,
             show_toolbar: true,
             context_menu: None,
             pointer: None,
@@ -151,9 +155,10 @@ impl App {
             last_hover_action: None,
             last_menu_hover: None,
             dragging_ann: None,
-            drag_start_base: None,
+            drag_has_moved: false,
             saved_path: None,
             save_dialog_rx: None,
+            has_copied: false,
             toast: None,
             last_theme_check: Instant::now(),
             dirty: true,
@@ -162,7 +167,21 @@ impl App {
     }
 
     fn invalidate_cache(&mut self) {
+        self.preview = None;
         self.cached_cropped = None;
+        self.has_copied = false;
+        self.dirty = true;
+    }
+
+    // Appending a top layer doesn't change any of the layers below it.
+    fn annotation_added(&mut self) {
+        self.preview = None;
+        if let Some(surf) = self.cached_cropped.as_mut() {
+            let crop = self.canvas.crop;
+            let ann = self.canvas.annotations.last().unwrap();
+            draw_annotation(surf, ann, -(crop.x as f64), -(crop.y as f64), &self.theme.font_family);
+        }
+        self.has_copied = false;
         self.dirty = true;
     }
 
@@ -298,14 +317,14 @@ impl App {
             let content = te.text.trim_end().to_string();
             if !content.is_empty() {
                 self.canvas.push_undo();
-                self.canvas.annotations.push(Annotation::Text {
+                self.canvas.annotations.push(Rc::new(Annotation::Text {
                     pos: te.pos,
                     text: content,
                     color: te.color,
                     size: te.size,
                     with_bg: te.with_bg,
-                });
-                self.invalidate_cache();
+                }));
+                self.annotation_added();
             } else {
                 self.dirty = true;
             }
@@ -332,6 +351,7 @@ impl App {
         self.commit_text_edit(win);
         self.canvas.pending_crop = None;
         self.canvas.active = None;
+        self.preview = None;
         self.canvas.selected = None;
         self.canvas.tool = tool;
         self.dirty = true;
@@ -339,9 +359,10 @@ impl App {
 
     fn do_copy(&mut self, win: &mut WaylandWindow) {
         self.commit_text_edit(win);
-        let surf = self.canvas.render_cropped(&self.theme.font_family);
-        match io::copy_surface(&surf, self.cfg.copy_command.as_deref()) {
+        let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
+        match io::copy_surface(surf, self.cfg.copy_command.as_deref()) {
             Ok(()) => {
+                self.has_copied = true;
                 io::notify(self.cfg.disable_notifications, "sima", "已复制标注图片到剪贴板");
                 self.show_toast("已复制到剪贴板");
                 if self.cfg.early_exit {
@@ -352,12 +373,23 @@ impl App {
         }
     }
 
-    fn save_to_path(&mut self, path: &PathBuf, win: &mut WaylandWindow) {
+    fn copy_on_exit_if_needed(&mut self, win: &mut WaylandWindow) {
+        if self.has_copied {
+            return;
+        }
         self.commit_text_edit(win);
-        let surf = self.canvas.render_cropped(&self.theme.font_family);
-        match io::save_surface(&surf, path) {
+        let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
+        if io::copy_surface(surf, self.cfg.copy_command.as_deref()).is_ok() {
+            self.has_copied = true;
+        }
+    }
+
+    fn save_to_path(&mut self, path: &Path, win: &mut WaylandWindow) {
+        self.commit_text_edit(win);
+        let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
+        match io::save_surface(surf, path) {
             Ok(()) => {
-                self.saved_path = Some(path.clone());
+                self.saved_path = Some(path.to_owned());
                 let display = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -502,6 +534,8 @@ impl App {
             UiAction::Undo => self.do_undo(ww, wh),
             UiAction::Redo => self.do_redo(ww, wh),
             UiAction::ResetView => self.reset_view(ww, wh),
+            UiAction::Copy => self.do_copy(win),
+            UiAction::Save => self.trigger_save(false, win),
         }
     }
 
@@ -526,6 +560,9 @@ impl App {
         match ev {
             WlEvent::Configure { width, height } => {
                 let (w, h) = (width as f64, height as f64);
+                if self.last_win_size == Some((w, h)) && self.context_menu.is_none() {
+                    return;
+                }
                 if !self.view.fitted {
                     let (iw, ih) = self.canvas.img_size();
                     let reserve = self.bottom_reserve(w, h);
@@ -734,13 +771,12 @@ impl App {
 
         self.commit_text_edit(win);
         self.left_down = true;
-        self.drag_start_base = Some(base_pt);
+        self.drag_has_moved = false;
 
         match self.canvas.tool {
             Tool::Select => {
                 if let Some(idx) = self.canvas.hit_test(base_pt, &self.theme.font_family) {
                     self.canvas.selected = Some(idx);
-                    self.canvas.push_undo();
                     self.dragging_ann = Some((idx, base_pt));
                 } else {
                     self.canvas.selected = None;
@@ -828,14 +864,14 @@ impl App {
                 self.canvas.push_undo();
                 let num = self.canvas.next_marker;
                 self.canvas.next_marker += 1;
-                self.canvas.annotations.push(Annotation::Marker {
+                self.canvas.annotations.push(Rc::new(Annotation::Marker {
                     pos: base_pt,
                     number: num,
                     color: self.canvas.color,
                     radius: (self.canvas.stroke_width * 1.8).clamp(11.0, 44.0),
-                });
+                }));
                 self.left_down = false;
-                self.invalidate_cache();
+                self.annotation_added();
             }
             Tool::Text => unreachable!(),
         }
@@ -846,8 +882,16 @@ impl App {
         let img_pt = self.view.screen_to_img(px, py);
 
         if let Some((idx, prev)) = self.dragging_ann {
+            if self.canvas.selected != Some(idx) || base_pt == prev {
+                return;
+            }
+            // A selection click must neither allocate a snapshot nor clear redo.
+            if !self.drag_has_moved {
+                self.canvas.push_undo();
+                self.drag_has_moved = true;
+            }
             if let Some(ann) = self.canvas.annotations.get_mut(idx) {
-                ann.translate(base_pt.x - prev.x, base_pt.y - prev.y);
+                Rc::make_mut(ann).translate(base_pt.x - prev.x, base_pt.y - prev.y);
                 self.dragging_ann = Some((idx, base_pt));
                 self.invalidate_cache();
             }
@@ -899,12 +943,17 @@ impl App {
             return;
         }
         self.left_down = false;
-        self.drag_start_base = None;
         self.dragging_ann = None;
 
         if self.canvas.active.is_some() {
+            let previous_len = self.canvas.annotations.len();
             self.canvas.commit_active();
-            self.invalidate_cache();
+            if self.canvas.annotations.len() > previous_len {
+                self.annotation_added();
+            } else {
+                self.preview = None;
+                self.dirty = true;
+            }
         }
         if self.canvas.pending_crop.is_some() {
             if self.canvas.commit_crop() {
@@ -1059,11 +1108,6 @@ impl App {
         cr.set_color(self.theme.bg);
         cr.paint();
 
-        // Build/reuse cached cropped surface
-        if self.cached_cropped.is_none() {
-            self.cached_cropped = Some(self.canvas.render_cropped(&self.theme.font_family));
-        }
-
         let (iw, ih) = self.canvas.img_size();
         let draw_w = iw as f64 * self.view.zoom;
         let draw_h = ih as f64 * self.view.zoom;
@@ -1078,17 +1122,15 @@ impl App {
             Rgba(0, 0, 0, if self.theme.dark { 95 } else { 32 }),
         );
 
-        // Blit image + active annotation
-        if let Some(active) = self.canvas.active.as_ref() {
-            let mut tmp = self.cached_cropped.as_ref().unwrap().clone_surface();
-            let ox = -(self.canvas.crop.x as f64);
-            let oy = -(self.canvas.crop.y as f64);
-            draw_annotation(&mut tmp, active, ox, oy, &self.theme.font_family);
-            cr.blit_surface(&tmp, self.view.pan_x, self.view.pan_y, self.view.zoom, self.view.zoom >= 3.0);
+        let font = &self.theme.font_family;
+        let source = self.canvas.committed(&mut self.cached_cropped, font);
+        let image = if let Some(active) = &self.canvas.active {
+            let preview = self.preview.get_or_insert_with(|| Preview::new(source));
+            preview.draw(source, active, self.canvas.crop, font)
         } else {
-            let surf = self.cached_cropped.as_ref().unwrap();
-            cr.blit_surface(surf, self.view.pan_x, self.view.pan_y, self.view.zoom, self.view.zoom >= 3.0);
-        }
+            source
+        };
+        cr.blit_surface(image, self.view.pan_x, self.view.pan_y, self.view.zoom, self.view.zoom >= 3.0);
 
         // Thin canvas border
         cr.stroke_rounded_rect(
@@ -1250,9 +1292,8 @@ fn main() {
 
     let mut app = App::new(cfg, base, source_name);
 
-    // Draw initial frame immediately
-    let _ = win.present(|cr, w, h| app.render(cr, w, h));
-    app.dirty = false;
+    // connect() queued the initial Configure. Render it once via the normal loop.
+    let mut title_size = (iw, ih);
 
     while !app.should_exit {
         // Compute poll timeout (for toast auto-hide, async file dialog, or theme live reload)
@@ -1264,15 +1305,12 @@ fn main() {
                 app.dirty = true;
                 timeout_ms = 0;
             } else {
-                let rem = (until - now).as_millis().min(500) as i32;
+                let rem = (until - now).as_millis() as i32;
                 timeout_ms = timeout_ms.min(rem.max(10));
             }
         }
         if app.save_dialog_rx.is_some() {
             timeout_ms = timeout_ms.min(80);
-        }
-        if app.dirty && !win.can_present() {
-            timeout_ms = timeout_ms.min(8);
         }
 
         let events = match win.poll_events(timeout_ms) {
@@ -1283,6 +1321,7 @@ fn main() {
             }
         };
 
+        let had_input = !events.is_empty();
         for ev in events {
             app.handle_event(ev, &mut win);
             if app.should_exit {
@@ -1290,6 +1329,9 @@ fn main() {
             }
         }
 
+        if app.should_exit {
+            break;
+        }
         app.poll_save_dialog(&mut win);
 
         // Live-reload GTK theme every ~1.5s
@@ -1301,13 +1343,18 @@ fn main() {
         }
 
         // Update compositor cursor shape per region
-        let cursor = app.compute_cursor(win.width() as f64, win.height() as f64);
-        win.set_cursor(cursor);
+        if had_input || app.dirty {
+            let cursor = app.compute_cursor(win.width() as f64, win.height() as f64);
+            win.set_cursor(cursor);
+        }
 
         // Update window title if crop changed
         if app.dirty && win.can_present() {
             let (cw, ch) = app.canvas.img_size();
-            win.set_title(&format!("sima — {} ({cw}×{ch})", app.title_base));
+            if title_size != (cw, ch) {
+                win.set_title(&format!("sima — {} ({cw}×{ch})", app.title_base));
+                title_size = (cw, ch);
+            }
             if let Err(e) = win.present(|cr, w, h| app.render(cr, w, h)) {
                 eprintln!("sima: 渲染失败: {e}");
                 break;
@@ -1315,4 +1362,6 @@ fn main() {
             app.dirty = false;
         }
     }
+
+    app.copy_on_exit_if_needed(&mut win);
 }

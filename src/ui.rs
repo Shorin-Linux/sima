@@ -16,6 +16,8 @@ pub enum UiAction {
     Undo,
     Redo,
     ResetView,
+    Copy,
+    Save,
 }
 
 #[derive(Clone, Debug)]
@@ -91,7 +93,7 @@ impl ToolbarLayout {
 
         // Group A: 12 tools
         let tools_w = 12.0 * btn + 11.0 * gap;
-        // Group B: 7 colors + divider + size slider + fill + divider + undo/redo/reset
+        // Group B: 7 colors + divider + size slider + fill + divider + undo/redo/reset + divider + copy/save
         let colors_w = 7.0 * sw_w + 6.0 * 2.0;
         let group_b_w = colors_w
             + (div_gap * 2.0 + 1.0)
@@ -99,7 +101,9 @@ impl ToolbarLayout {
             + gap
             + btn
             + (div_gap * 2.0 + 1.0)
-            + (btn * 3.0 + gap * 2.0);
+            + (btn * 3.0 + gap * 2.0)
+            + (div_gap * 2.0 + 1.0)
+            + (btn * 2.0 + gap);
 
         let single_row_w = pad_x * 2.0 + tools_w + (div_gap * 2.0 + 1.0) + group_b_w;
         let two_row = single_row_w + 24.0 > win_w;
@@ -210,6 +214,15 @@ impl ToolbarLayout {
         items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Redo, tip: "恢复 (Ctrl+Y)", enabled: can_redo });
         cx += btn + gap;
         items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::ResetView, tip: "重置视图 (0)", enabled: true });
+        cx += btn;
+
+        cx += div_gap;
+        v_dividers.push((cx, y + 6.0, y + btn - 6.0));
+        cx += 1.0 + div_gap;
+
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Copy, tip: "复制 (Ctrl+C)", enabled: true });
+        cx += btn + gap;
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Save, tip: "保存 (Ctrl+S)", enabled: true });
     }
 
     pub fn hit(&self, px: f64, py: f64) -> Option<&HitBox> {
@@ -560,6 +573,45 @@ fn draw_icon(cr: &Context, action: UiAction, cx: f64, cy: f64, fg: Rgba, canvas:
             cr.new_path();
             cr.arc(cx, cy, 2.0, 0.0, std::f64::consts::TAU);
             cr.fill();
+        }
+        UiAction::Copy => {
+            // Front sheet
+            cr.stroke_rounded_rect(cx - 2.4, cy - 6.4, 9.6, 11.2, 1.8, 1.8, fg);
+            // Back sheet peeking out bottom-left
+            cr.set_line_width(1.8);
+            cr.new_path();
+            cr.move_to(cx - 2.4, cy - 2.8);
+            cr.line_to(cx - 6.4, cy - 2.8);
+            cr.line_to(cx - 6.4, cy + 7.0);
+            cr.line_to(cx + 3.0, cy + 7.0);
+            cr.line_to(cx + 3.0, cy + 4.8);
+            cr.stroke();
+        }
+        UiAction::Save => {
+            // Floppy disk (软盘) outline with top-right beveled corner
+            cr.set_line_width(1.9);
+            cr.new_path();
+            cr.move_to(cx - 7.0, cy - 7.0);
+            cr.line_to(cx + 3.6, cy - 7.0);
+            cr.line_to(cx + 7.0, cy - 3.6);
+            cr.line_to(cx + 7.0, cy + 7.0);
+            cr.line_to(cx - 7.0, cy + 7.0);
+            cr.close_path();
+            cr.stroke();
+            // Top metal shutter slot
+            cr.new_path();
+            cr.move_to(cx - 3.6, cy - 7.0);
+            cr.line_to(cx - 3.6, cy - 2.2);
+            cr.line_to(cx + 2.4, cy - 2.2);
+            cr.line_to(cx + 2.4, cy - 7.0);
+            cr.stroke();
+            // Bottom label area
+            cr.new_path();
+            cr.move_to(cx - 4.2, cy + 7.0);
+            cr.line_to(cx - 4.2, cy + 1.6);
+            cr.line_to(cx + 4.2, cy + 1.6);
+            cr.line_to(cx + 4.2, cy + 7.0);
+            cr.stroke();
         }
         UiAction::Color(_) | UiAction::SizeSlider => {}
     }

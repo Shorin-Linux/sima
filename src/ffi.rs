@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn cairo_surface_mark_dirty(surface: *mut c_void);
     fn cairo_surface_destroy(surface: *mut c_void);
     fn cairo_image_surface_get_data(surface: *mut c_void) -> *mut u8;
+    fn cairo_image_surface_get_format(surface: *mut c_void) -> c_int;
     fn cairo_image_surface_get_width(surface: *mut c_void) -> c_int;
     fn cairo_image_surface_get_height(surface: *mut c_void) -> c_int;
     fn cairo_image_surface_get_stride(surface: *mut c_void) -> c_int;
@@ -159,18 +160,13 @@ impl Surface {
             }
             return Err("PNG 解码失败".into());
         }
-        // Ensure ARGB32 format for consistent pixel ops (mosaic/blur).
-        let w = unsafe { cairo_image_surface_get_width(raw) }.max(1) as u32;
-        let h = unsafe { cairo_image_surface_get_height(raw) }.max(1) as u32;
-        let dst = Self::new(w, h)?;
-        {
-            let cr = dst.context();
-            unsafe {
-                cairo_set_source_surface(cr.raw, raw, 0.0, 0.0);
-                cairo_paint(cr.raw);
-            }
+        // Own the decoded surface before any fallible conversion.
+        let decoded = Self { raw };
+        if unsafe { cairo_image_surface_get_format(raw) } == CAIRO_FORMAT_ARGB32 {
+            return Ok(decoded);
         }
-        unsafe { cairo_surface_destroy(raw) };
+        let dst = Self::new(decoded.width(), decoded.height())?;
+        dst.context().blit_surface(&decoded, 0.0, 0.0, 1.0, false);
         Ok(dst)
     }
 
@@ -430,16 +426,31 @@ pub fn measure_text_standalone(text: &str, font_family: &str, size_px: f64) -> (
 // ---------- Lazy gdk-pixbuf loader (only loaded for JPEG/WebP/BMP, never for PNG/PPM) ----------
 
 pub fn decode_with_gdk_pixbuf(bytes: &[u8]) -> Result<Surface, String> {
+    struct Library(*mut c_void);
+    impl Drop for Library {
+        fn drop(&mut self) {
+            unsafe { libc::dlclose(self.0) };
+        }
+    }
+    struct Loader(*mut c_void);
+    impl Drop for Loader {
+        fn drop(&mut self) {
+            unsafe { g_object_unref(self.0) };
+        }
+    }
     unsafe {
-        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+        // GObject types can outlive the loader. Balance every dlopen while
+        // keeping registered type callbacks valid for the process lifetime.
+        let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), flags);
         if lib.is_null() {
             return Err("无法加载 libgdk_pixbuf-2.0.so.0 解码该图片格式".into());
         }
+        let _library = Library(lib);
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
                 let p = libc::dlsym(lib, concat!($name, "\0").as_ptr().cast());
                 if p.is_null() {
-                    libc::dlclose(lib);
                     return Err(format!("缺少符号 {}", $name));
                 }
                 std::mem::transmute::<*mut c_void, $ty>(p)
@@ -459,12 +470,15 @@ pub fn decode_with_gdk_pixbuf(bytes: &[u8]) -> Result<Surface, String> {
         let get_pixels: extern "C" fn(*mut c_void) -> *const u8 = sym!("gdk_pixbuf_get_pixels", _);
 
         let loader = loader_new();
-        let mut err: *mut c_void = null_mut();
-        let ok1 = loader_write(loader, bytes.as_ptr(), bytes.len(), &mut err);
-        let ok2 = loader_close(loader, if err.is_null() { &mut err } else { null_mut() });
+        if loader.is_null() {
+            return Err("创建图片解码器失败".into());
+        }
+        let _loader = Loader(loader);
+        // No GError details are consumed, so don't allocate one on error.
+        let ok1 = loader_write(loader, bytes.as_ptr(), bytes.len(), null_mut());
+        let ok2 = loader_close(loader, null_mut());
         let pb = loader_get_pixbuf(loader);
         if ok1 == 0 || ok2 == 0 || pb.is_null() {
-            g_object_unref(loader);
             return Err("图片格式解码失败".into());
         }
         let w = get_width(pb).max(1) as u32;
@@ -493,7 +507,6 @@ pub fn decode_with_gdk_pixbuf(bytes: &[u8]) -> Result<Surface, String> {
             }
         }
         surf.mark_dirty();
-        g_object_unref(loader);
         Ok(surf)
     }
 }
