@@ -207,7 +207,7 @@ impl ToolbarLayout {
 
         items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Undo, tip: "撤销 (Ctrl+Z)", enabled: can_undo });
         cx += btn + gap;
-        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Redo, tip: "重做 (Ctrl+Shift+Z)", enabled: can_redo });
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Redo, tip: "恢复 (Ctrl+Y)", enabled: can_redo });
         cx += btn + gap;
         items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::ResetView, tip: "重置视图 (0)", enabled: true });
     }
@@ -629,7 +629,7 @@ impl ContextMenu {
 
         for (label, shortcut, action, enabled) in [
             ("撤销", "Ctrl+Z", MenuAction::Undo, can_undo),
-            ("重做", "Ctrl+Y", MenuAction::Redo, can_redo),
+            ("恢复", "Ctrl+Y", MenuAction::Redo, can_redo),
         ] {
             items.push(MenuItem { y: cy, h: item_h, label, shortcut, action, enabled });
             cy += item_h;
