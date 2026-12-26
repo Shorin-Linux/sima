@@ -1,0 +1,33 @@
+[package]
+name = "sima"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-lightweight, Wayland-native screenshot & image annotator"
+
+[dependencies]
+winit = { version = "0.30", default-features = false, features = [
+    "wayland",
+    "wayland-dlopen",
+    "wayland-csd-adwaita",
+    "rwh_06",
+] }
+softbuffer = { version = "0.4", default-features = false, features = [
+    "wayland",
+    "wayland-dlopen",
+] }
+tiny-skia = "0.11"
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "bmp",
+    "pnm",
+] }
+ab_glyph = "0.2"
+memmap2 = "0.9"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
