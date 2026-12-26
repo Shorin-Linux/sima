@@ -203,13 +203,20 @@ impl App {
 
     fn adjust_size(&mut self, delta: f64) {
         if self.canvas.tool == Tool::Text {
-            self.canvas.font_size = (self.canvas.font_size + delta * 2.0).clamp(MIN_FONT, MAX_FONT);
+            let step = if self.canvas.font_size >= 48.0 { delta * 4.0 } else { delta * 2.0 };
+            self.canvas.font_size = (self.canvas.font_size + step).clamp(MIN_FONT, MAX_FONT);
             if let Some(te) = self.text_edit.as_mut() {
                 te.size = self.canvas.font_size;
             }
             self.show_toast(format!("字号 {}px", self.canvas.font_size.round() as u32));
         } else {
-            let step = if self.canvas.stroke_width >= 12.0 { delta * 2.0 } else { delta };
+            let step = if self.canvas.stroke_width >= 32.0 {
+                delta * 4.0
+            } else if self.canvas.stroke_width >= 12.0 {
+                delta * 2.0
+            } else {
+                delta
+            };
             self.canvas.stroke_width = (self.canvas.stroke_width + step).clamp(MIN_STROKE, MAX_STROKE);
             self.show_toast(format!("画笔粗细 {}px", self.canvas.stroke_width.round() as u32));
         }
@@ -789,7 +796,7 @@ impl App {
                 self.dirty = true;
             }
             Tool::Mosaic => {
-                let block = (self.canvas.stroke_width * 2.5).round().clamp(6.0, 40.0) as u32;
+                let block = (self.canvas.stroke_width * 2.0).round().clamp(6.0, 64.0) as u32;
                 self.canvas.active = Some(Annotation::Mosaic {
                     start: base_pt,
                     end: base_pt,
@@ -798,7 +805,7 @@ impl App {
                 self.dirty = true;
             }
             Tool::Blur => {
-                let radius = (self.canvas.stroke_width * 2.0).round().clamp(4.0, 28.0) as u32;
+                let radius = (self.canvas.stroke_width * 1.5).round().clamp(4.0, 40.0) as u32;
                 self.canvas.active = Some(Annotation::Blur {
                     start: base_pt,
                     end: base_pt,
@@ -814,7 +821,7 @@ impl App {
                     pos: base_pt,
                     number: num,
                     color: self.canvas.color,
-                    radius: (self.canvas.stroke_width * 2.2).clamp(11.0, 28.0),
+                    radius: (self.canvas.stroke_width * 1.8).clamp(11.0, 44.0),
                 });
                 self.left_down = false;
                 self.invalidate_cache();

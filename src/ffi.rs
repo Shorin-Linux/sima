@@ -394,6 +394,7 @@ impl Context {
             pango_font_description_free(desc);
             g_object_unref(layout);
         }
+        self.new_path();
         self.restore();
     }
 

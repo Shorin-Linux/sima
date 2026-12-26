@@ -3,9 +3,9 @@ use crate::ffi::Context;
 use crate::theme::{Rgba, Theme};
 
 pub const MIN_STROKE: f64 = 1.0;
-pub const MAX_STROKE: f64 = 48.0;
+pub const MAX_STROKE: f64 = 96.0;
 pub const MIN_FONT: f64 = 12.0;
-pub const MAX_FONT: f64 = 96.0;
+pub const MAX_FONT: f64 = 160.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
@@ -49,7 +49,7 @@ pub struct ToolbarLayout {
 /// Horizontal track span inside the SizeSlider HitBox: `(track_x0, track_x1)`.
 pub fn slider_track_span(it: &HitBox) -> (f64, f64) {
     let x0 = it.x + 8.0;
-    let x1 = it.x + it.w - 44.0;
+    let x1 = it.x + it.w - 50.0;
     (x0, x1.max(x0 + 24.0))
 }
 
@@ -86,7 +86,7 @@ impl ToolbarLayout {
         let row_h = btn;
         let div_gap = 8.0;
         let sw_w = 26.0;
-        let slider_w = 136.0;
+        let slider_w = 146.0;
 
         // Group A: 12 tools
         let tools_w = 12.0 * btn + 11.0 * gap;
@@ -273,16 +273,19 @@ pub fn draw_toolbar(
                 let selected = canvas.color == c;
                 let (cx, cy) = (it.x + it.w * 0.5, it.y + it.h * 0.5);
                 if selected {
+                    cr.new_path();
                     cr.arc(cx, cy, 10.8, 0.0, std::f64::consts::TAU);
                     cr.set_color(theme.accent);
                     cr.set_line_width(2.0);
                     cr.stroke();
                 } else if is_hover {
+                    cr.new_path();
                     cr.arc(cx, cy, 10.2, 0.0, std::f64::consts::TAU);
                     cr.set_color(theme.text_dim);
                     cr.set_line_width(1.4);
                     cr.stroke();
                 }
+                cr.new_path();
                 cr.arc(cx, cy, 7.8, 0.0, std::f64::consts::TAU);
                 cr.set_color(c);
                 cr.fill_preserve();
@@ -313,10 +316,12 @@ pub fn draw_toolbar(
                 // Thumb
                 let thumb_r = if dragging_slider || is_hover { 8.0 } else { 7.0 };
                 if dragging_slider || is_hover {
+                    cr.new_path();
                     cr.arc(thumb_x, cy, thumb_r + 3.0, 0.0, std::f64::consts::TAU);
                     cr.set_color(theme.accent.with_alpha(55));
                     cr.fill();
                 }
+                cr.new_path();
                 cr.arc(thumb_x, cy, thumb_r, 0.0, std::f64::consts::TAU);
                 cr.set_color(Rgba::rgb(250, 251, 255));
                 cr.fill_preserve();
@@ -332,7 +337,7 @@ pub fn draw_toolbar(
                 };
                 cr.draw_text_centered(
                     &format!("{val}px"),
-                    x1 + 24.0,
+                    x1 + 27.0,
                     cy,
                     &theme.font_family,
                     13.0,

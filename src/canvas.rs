@@ -493,24 +493,32 @@ pub fn draw_annotation(surf: &mut Surface, ann: &Annotation, ox: f64, oy: f64, f
             if len < 1.0 {
                 return;
             }
-            let head_len = (*width * 3.6).clamp(14.0, 34.0).min(len * 0.65);
-            let head_w = head_len * 0.52;
             let (ux, uy) = (dx / len, dy / len);
             let (px, py) = (-uy, ux);
-            let (bx, by) = (ex - ux * head_len * 0.82, ey - uy * head_len * 0.82);
+            let angle = dy.atan2(dx);
+
+            // Scale arrowhead proportionally with stroke width so thick arrows remain crisp and unmistakable.
+            let head_len = (*width * 3.4).max(16.0).min(len * 0.62);
+            let head_half_w = (head_len * 0.55).max((*width * 1.45).min(len * 0.42));
+            let neck_dist = head_len * 0.78;
+            let shaft_len = (len - neck_dist).max(0.0);
+            let neck_half_w = (*width * 0.5).min(head_half_w * 0.48);
+            let tail_r = (*width * 0.36).max(1.0).min(neck_half_w);
+
+            let (nx, ny) = (ex - ux * neck_dist, ey - uy * neck_dist);
+            let (wx1, wy1) = (ex - ux * head_len + px * head_half_w, ey - uy * head_len + py * head_half_w);
+            let (wx2, wy2) = (ex - ux * head_len - px * head_half_w, ey - uy * head_len - py * head_half_w);
 
             cr.set_color(*color);
-            cr.set_line_width(*width);
-            cr.set_round_caps();
-            cr.move_to(sx, sy);
-            cr.line_to(bx, by);
-            cr.stroke();
-
             cr.new_path();
             cr.move_to(ex, ey);
-            cr.line_to(ex - ux * head_len + px * head_w, ey - uy * head_len + py * head_w);
-            cr.line_to(bx, by);
-            cr.line_to(ex - ux * head_len - px * head_w, ey - uy * head_len - py * head_w);
+            cr.line_to(wx1, wy1);
+            cr.line_to(nx + px * neck_half_w, ny + py * neck_half_w);
+            if shaft_len > 0.5 {
+                cr.arc(sx, sy, tail_r, angle + std::f64::consts::FRAC_PI_2, angle + std::f64::consts::PI * 1.5);
+            }
+            cr.line_to(nx - px * neck_half_w, ny - py * neck_half_w);
+            cr.line_to(wx2, wy2);
             cr.close_path();
             cr.fill();
         }
