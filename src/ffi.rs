@@ -15,7 +15,6 @@ pub const CAIRO_STATUS_SUCCESS: c_int = 0;
 pub const CAIRO_STATUS_READ_ERROR: c_int = 10;
 
 type CairoReadFunc = unsafe extern "C" fn(*mut c_void, *mut u8, c_uint) -> c_int;
-type CairoWriteFunc = unsafe extern "C" fn(*mut c_void, *const u8, c_uint) -> c_int;
 
 #[link(name = "cairo")]
 unsafe extern "C" {
@@ -28,11 +27,6 @@ unsafe extern "C" {
         stride: c_int,
     ) -> *mut c_void;
     fn cairo_image_surface_create_from_png_stream(read_func: CairoReadFunc, closure: *mut c_void) -> *mut c_void;
-    fn cairo_surface_write_to_png_stream(
-        surface: *mut c_void,
-        write_func: CairoWriteFunc,
-        closure: *mut c_void,
-    ) -> c_int;
     fn cairo_surface_status(surface: *mut c_void) -> c_int;
     fn cairo_surface_flush(surface: *mut c_void);
     fn cairo_surface_mark_dirty(surface: *mut c_void);
@@ -76,6 +70,7 @@ unsafe extern "C" {
     fn cairo_stroke(cr: *mut c_void);
     fn cairo_fill(cr: *mut c_void);
     fn cairo_fill_preserve(cr: *mut c_void);
+    fn cairo_clip(cr: *mut c_void);
 }
 
 #[link(name = "pangocairo-1.0")]
@@ -171,21 +166,7 @@ impl Surface {
     }
 
     pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
-        unsafe extern "C" fn write_cb(closure: *mut c_void, data: *const u8, len: c_uint) -> c_int {
-            let v = unsafe { &mut *(closure as *mut Vec<u8>) };
-            let slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
-            v.extend_from_slice(slice);
-            CAIRO_STATUS_SUCCESS
-        }
-        let mut out = Vec::new();
-        let st = unsafe {
-            cairo_surface_flush(self.raw);
-            cairo_surface_write_to_png_stream(self.raw, write_cb, (&mut out as *mut Vec<u8>).cast())
-        };
-        if st != CAIRO_STATUS_SUCCESS {
-            return Err("PNG 编码失败".into());
-        }
-        Ok(out)
+        crate::png::encode(self)
     }
 
     pub fn width(&self) -> u32 {
@@ -310,6 +291,11 @@ impl Context {
     pub fn set_even_odd(&self) {
         unsafe { cairo_set_fill_rule(self.raw, CAIRO_FILL_RULE_EVEN_ODD) };
     }
+    pub fn clip_rect(&self, x: f64, y: f64, w: f64, h: f64) {
+        self.new_path();
+        self.rectangle(x, y, w, h);
+        unsafe { cairo_clip(self.raw) };
+    }
     pub fn stroke(&self) {
         unsafe { cairo_stroke(self.raw) };
     }
@@ -333,14 +319,38 @@ impl Context {
         self.restore();
     }
 
+    /// Soft drop shadow. Only the visible ring is painted, never the area under the panel.
+    pub fn shadow(&self, x: f64, y: f64, w: f64, h: f64, r: f64, spread: f64, alpha: u8) {
+        const STEPS: u32 = 10;
+        self.save();
+        self.set_even_odd();
+        self.set_color(Rgba(0, 0, 0, (alpha as u32).div_ceil(STEPS) as u8));
+        let drop = spread * 0.25;
+        for i in 1..=STEPS {
+            let t = i as f64 / STEPS as f64;
+            // Closer rings overlap more, so the shade falls off smoothly.
+            let g = spread * t * t;
+            self.new_path();
+            self.rounded_rect_subpath(x - g, y - g + drop, w + g * 2.0, h + g * 2.0, r + g);
+            self.rounded_rect_subpath(x + 1.0, y + 1.0, w - 2.0, h - 2.0, r);
+            self.fill();
+        }
+        self.restore();
+    }
+
     pub fn rounded_rect_path(&self, x: f64, y: f64, w: f64, h: f64, r: f64) {
+        self.new_path();
+        self.rounded_rect_subpath(x, y, w, h, r);
+    }
+
+    fn rounded_rect_subpath(&self, x: f64, y: f64, w: f64, h: f64, r: f64) {
         let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
         let pi = std::f64::consts::PI;
-        self.new_path();
         if r <= 0.1 {
             self.rectangle(x, y, w, h);
             return;
         }
+        self.move_to(x + r, y);
         self.arc(x + w - r, y + r, r, -pi * 0.5, 0.0);
         self.arc(x + w - r, y + h - r, r, 0.0, pi * 0.5);
         self.arc(x + r, y + h - r, r, pi * 0.5, pi);
@@ -524,6 +534,7 @@ unsafe extern "C" {
         flags: c_int,
     ) -> *mut c_void;
     fn xkb_keymap_unref(keymap: *mut c_void);
+    fn xkb_keymap_key_repeats(keymap: *mut c_void, key: u32) -> c_int;
     fn xkb_state_new(keymap: *mut c_void) -> *mut c_void;
     fn xkb_state_unref(state: *mut c_void);
     fn xkb_state_update_mask(
@@ -591,6 +602,11 @@ impl Xkb {
             return 0;
         }
         unsafe { xkb_state_key_get_one_sym(self.state, wl_key + 8) }
+    }
+
+    /// Whether holding this key repeats it. Modifiers don't.
+    pub fn repeats(&self, wl_key: u32) -> bool {
+        !self.keymap.is_null() && unsafe { xkb_keymap_key_repeats(self.keymap, wl_key + 8) == 1 }
     }
 
     pub fn key_utf8(&self, wl_key: u32) -> String {

@@ -7,6 +7,8 @@ pub const MAX_STROKE: f64 = 96.0;
 pub const MIN_FONT: f64 = 12.0;
 pub const MAX_FONT: f64 = 160.0;
 
+const COLOR_NAMES: [&str; PRESET_COLORS.len()] = ["红色", "橙色", "黄色", "绿色", "蓝色", "白色", "黑色"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
     Tool(Tool),
@@ -183,7 +185,7 @@ impl ToolbarLayout {
         can_redo: bool,
     ) {
         for i in 0..PRESET_COLORS.len() {
-            items.push(HitBox { x: cx, y, w: sw_w, h: btn, action: UiAction::Color(i), tip: "切换颜色", enabled: true });
+            items.push(HitBox { x: cx, y, w: sw_w, h: btn, action: UiAction::Color(i), tip: COLOR_NAMES[i], enabled: true });
             cx += sw_w + 2.0;
         }
         cx -= 2.0;
@@ -198,7 +200,7 @@ impl ToolbarLayout {
             w: slider_w,
             h: btn,
             action: UiAction::SizeSlider,
-            tip: "拖动或滚轮调节粗细 / 字号 ([ / ])",
+            tip: "粗细 / 字号 ([ ])",
             enabled: true,
         });
         cx += slider_w + gap;
@@ -249,14 +251,8 @@ pub fn draw_toolbar(
     win_w: f64,
 ) {
     // Drop shadow + surface + 1px border
-    cr.fill_rounded_rect(
-        layout.bar_x - 2.0,
-        layout.bar_y + 4.0,
-        layout.bar_w + 4.0,
-        layout.bar_h + 2.0,
-        16.0,
-        Rgba(0, 0, 0, if theme.dark { 96 } else { 38 }),
-    );
+    let shade = if theme.dark { 110 } else { 44 };
+    cr.shadow(layout.bar_x, layout.bar_y, layout.bar_w, layout.bar_h, 14.0, 16.0, shade);
     cr.fill_rounded_rect(layout.bar_x, layout.bar_y, layout.bar_w, layout.bar_h, 14.0, theme.surface);
     cr.stroke_rounded_rect(layout.bar_x + 0.5, layout.bar_y + 0.5, layout.bar_w - 1.0, layout.bar_h - 1.0, 14.0, 1.0, theme.border);
 
@@ -306,7 +302,7 @@ pub fn draw_toolbar(
                 cr.arc(cx, cy, 7.8, 0.0, std::f64::consts::TAU);
                 cr.set_color(c);
                 cr.fill_preserve();
-                cr.set_color(Rgba(128, 128, 128, 95));
+                cr.set_color(Rgba(128, 128, 128, 140));
                 cr.set_line_width(1.0);
                 cr.stroke();
             }
@@ -389,6 +385,7 @@ pub fn draw_toolbar(
         let ph = th + 10.0;
         let px = (it.x + it.w * 0.5 - pw * 0.5).clamp(8.0, (win_w - pw - 8.0).max(8.0));
         let py = (layout.bar_y - ph - 10.0).max(8.0);
+        cr.shadow(px, py, pw, ph, 8.0, 8.0, if theme.dark { 80 } else { 36 });
         cr.fill_rounded_rect(px, py, pw, ph, 8.0, theme.surface);
         cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 8.0, 1.0, theme.border);
         cr.draw_text(it.tip, px + 9.0, py + 5.0, &theme.font_family, 13.5, theme.text);
@@ -401,9 +398,10 @@ pub fn draw_toast(cr: &Context, msg: &str, theme: &Theme, win_w: f64) {
     let ph = th + 14.0;
     let px = ((win_w - pw) * 0.5).max(12.0);
     let py = 16.0;
-    cr.fill_rounded_rect(px, py + 3.0, pw, ph, 11.0, Rgba(0, 0, 0, 70));
-    cr.fill_rounded_rect(px, py, pw, ph, 11.0, theme.surface);
-    cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 11.0, 1.0, theme.border);
+    let r = ph * 0.5;
+    cr.shadow(px, py, pw, ph, r, 12.0, if theme.dark { 90 } else { 40 });
+    cr.fill_rounded_rect(px, py, pw, ph, r, theme.surface);
+    cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, r, 1.0, theme.border);
     cr.draw_text(msg, px + 14.0, py + 7.0, &theme.font_family, 14.0, theme.text);
 }
 
@@ -647,10 +645,10 @@ impl ContextMenu {
         can_redo: bool,
         show_toolbar: bool,
     ) -> Self {
-        let w = 236.0;
-        let pad_y = 8.0;
-        let item_h = 36.0;
-        let div_h = 11.0;
+        let w = 232.0;
+        let pad_y = 6.0;
+        let item_h = 32.0;
+        let div_h = 9.0;
 
         let mut items = Vec::with_capacity(7);
         let mut dividers = Vec::new();
@@ -658,8 +656,8 @@ impl ContextMenu {
 
         for (label, shortcut, action, enabled) in [
             ("复制图片", "Ctrl+C", MenuAction::Copy, true),
-            ("保存...", "Ctrl+S", MenuAction::Save, true),
-            ("另存为...", "Ctrl+Shift+S", MenuAction::SaveAs, true),
+            ("保存…", "Ctrl+S", MenuAction::Save, true),
+            ("另存为…", "Ctrl+Shift+S", MenuAction::SaveAs, true),
         ] {
             items.push(MenuItem { y: cy, h: item_h, label, shortcut, action, enabled });
             cy += item_h;
@@ -716,14 +714,7 @@ impl ContextMenu {
 }
 
 pub fn draw_context_menu(cr: &Context, menu: &ContextMenu, theme: &Theme, hover: Option<(f64, f64)>) {
-    cr.fill_rounded_rect(
-        menu.x - 2.0,
-        menu.y + 5.0,
-        menu.w + 4.0,
-        menu.h + 2.0,
-        14.0,
-        Rgba(0, 0, 0, if theme.dark { 115 } else { 44 }),
-    );
+    cr.shadow(menu.x, menu.y, menu.w, menu.h, 12.0, 18.0, if theme.dark { 120 } else { 50 });
     cr.fill_rounded_rect(menu.x, menu.y, menu.w, menu.h, 12.0, theme.surface);
     cr.stroke_rounded_rect(menu.x + 0.5, menu.y + 0.5, menu.w - 1.0, menu.h - 1.0, 12.0, 1.0, theme.border);
 
@@ -740,7 +731,7 @@ pub fn draw_context_menu(cr: &Context, menu: &ContextMenu, theme: &Theme, hover:
     for it in &menu.items {
         let iy = menu.y + it.y;
         if it.enabled && hovered == Some(it.action) {
-            cr.fill_rounded_rect(menu.x + 6.0, iy + 2.0, menu.w - 12.0, it.h - 4.0, 7.0, theme.hover);
+            cr.fill_rounded_rect(menu.x + 6.0, iy, menu.w - 12.0, it.h, 7.0, theme.hover);
         }
         let fg = if it.enabled {
             theme.text

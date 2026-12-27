@@ -44,7 +44,7 @@ impl Tool {
             Tool::Ellipse => "椭圆 (7)",
             Tool::Line => "直线 (8)",
             Tool::Mosaic => "马赛克 (9)",
-            Tool::Marker => "序号 (0)",
+            Tool::Marker => "序号 (N)",
             Tool::Text => "文字 (T)",
         }
     }
@@ -75,18 +75,13 @@ impl CropRect {
         Self { x: 0, y: 0, w, h }
     }
 
-    pub fn from_pts(a: Pt, b: Pt, max_w: u32, max_h: u32) -> Option<Self> {
+    /// The whole pixels between two points, kept inside the image.
+    pub fn span(a: Pt, b: Pt, max_w: u32, max_h: u32) -> Self {
         let x0 = a.x.min(b.x).clamp(0.0, max_w as f64).round() as u32;
         let y0 = a.y.min(b.y).clamp(0.0, max_h as f64).round() as u32;
         let x1 = a.x.max(b.x).clamp(0.0, max_w as f64).round() as u32;
         let y1 = a.y.max(b.y).clamp(0.0, max_h as f64).round() as u32;
-        let w = x1.saturating_sub(x0);
-        let h = y1.saturating_sub(y0);
-        if w >= 8 && h >= 8 {
-            Some(Self { x: x0, y: y0, w, h })
-        } else {
-            None
-        }
+        Self { x: x0, y: y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) }
     }
 }
 
@@ -370,12 +365,11 @@ impl Canvas {
 
     pub fn commit_crop(&mut self) -> bool {
         let Some((a, b)) = self.pending_crop.take() else { return false };
-        let (bw, bh) = (self.base.width(), self.base.height());
-        let a_base = Pt::new(a.x + self.crop.x as f64, a.y + self.crop.y as f64);
-        let b_base = Pt::new(b.x + self.crop.x as f64, b.y + self.crop.y as f64);
-        if let Some(new_crop) = CropRect::from_pts(a_base, b_base, bw, bh) {
+        // Only what is on screen can be picked, not what an earlier crop removed.
+        let r = CropRect::span(a, b, self.crop.w, self.crop.h);
+        if r.w >= 8 && r.h >= 8 {
             self.push_undo();
-            self.crop = new_crop;
+            self.crop = CropRect { x: self.crop.x + r.x, y: self.crop.y + r.y, ..r };
             self.selected = None;
             return true;
         }
@@ -459,6 +453,12 @@ impl Canvas {
 fn damage_region(
     source: &Surface, active: &Annotation, crop: CropRect, font: &str,
 ) -> Option<(usize, usize, usize, usize)> {
+    let (x0, y0, x1, y1) = painted_bounds(active, crop, font);
+    clamp_region(source, x0, y0, x1, y1)
+}
+
+/// Everything `draw_annotation` may touch, in cropped-image pixels.
+pub fn painted_bounds(active: &Annotation, crop: CropRect, font: &str) -> Bounds {
     let (ox, oy) = (-(crop.x as f64), -(crop.y as f64));
     let (x0, y0, x1, y1) = active.bounds(font);
     // Hit-test bounds omit the wide highlighter stroke and arrow wings.
@@ -467,7 +467,7 @@ fn damage_region(
         Annotation::Arrow { width, .. } => (width * 2.0).max(16.0),
         _ => 0.0,
     } + 2.0;
-    clamp_region(source, x0 + ox - pad, y0 + oy - pad, x1 + ox + pad, y1 + oy + pad)
+    (x0 + ox - pad, y0 + oy - pad, x1 + ox + pad, y1 + oy + pad)
 }
 
 /// While moving a top layer, keep only the pixels it covered. The surface
@@ -673,14 +673,18 @@ pub fn draw_annotation(surf: &mut Surface, ann: &Annotation, ox: f64, oy: f64, f
             let (x, y) = (pos.x + ox, pos.y + oy);
             if *with_bg && !text.is_empty() {
                 let (tw, th) = cr.measure_text(text, font_family, *size);
-                let luma = (color.0 as u32 * 299 + color.1 as u32 * 587 + color.2 as u32 * 114) / 1000;
-                let bg = if luma > 120 { Rgba(18, 20, 24, 190) } else { Rgba(248, 250, 252, 205) };
-                cr.fill_rounded_rect(x - 6.0, y - 4.0, tw + 12.0, th + 8.0, 6.0, bg);
+                cr.fill_rounded_rect(x - 6.0, y - 4.0, tw + 12.0, th + 8.0, 6.0, text_backing(*color));
             }
             cr.draw_text(text, x, y, font_family, *size, *color);
         }
         Annotation::Mosaic { .. } => {}
     }
+}
+
+/// Contrasting backing for text, shared by the editor and the final render.
+pub fn text_backing(color: Rgba) -> Rgba {
+    let luma = (color.0 as u32 * 299 + color.1 as u32 * 587 + color.2 as u32 * 114) / 1000;
+    if luma > 120 { Rgba(18, 20, 24, 190) } else { Rgba(248, 250, 252, 205) }
 }
 
 fn draw_polyline(cr: &Context, points: &[Pt], ox: f64, oy: f64, color: Rgba, width: f64) {
@@ -837,6 +841,16 @@ mod tests {
             assert!(actual.data() == expected.data(), "stale pixels after {ann:?}");
             assert!(src.data() == original);
         }
+    }
+
+    #[test]
+    fn a_second_crop_stays_inside_the_first() {
+        let mut c = Canvas::new(Surface::new(200, 100).unwrap(), Tool::Crop);
+        c.pending_crop = Some((Pt::new(50.0, 20.0), Pt::new(150.0, 80.0)));
+        assert!(c.commit_crop());
+        c.pending_crop = Some((Pt::new(30.0, 10.0), Pt::new(900.0, -900.0)));
+        assert!(c.commit_crop());
+        assert_eq!(c.crop, CropRect { x: 80, y: 20, w: 70, h: 10 });
     }
 
     #[test]

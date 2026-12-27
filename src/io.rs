@@ -197,23 +197,17 @@ fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, String> {
     Ok(surf)
 }
 
-/// Save Cairo ARGB32 surface as PNG (creating parent dirs automatically).
-pub fn save_surface(surf: &Surface, path: &Path) -> Result<Vec<u8>, String> {
+/// Writes PNG bytes to `path`, creating its folder if needed.
+pub fn save_png(png: &[u8], path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
-    let png = surf.to_png_bytes()?;
-    std::fs::write(path, &png).map_err(|e| format!("保存失败: {e}"))?;
-    Ok(png)
+    std::fs::write(path, png).map_err(|e| format!("保存失败: {e}"))
 }
 
 /// Copy PNG bytes to clipboard using custom command or `wl-copy --type image/png`.
-pub fn copy_surface(surf: &Surface, copy_cmd: Option<&str>) -> Result<(), String> {
-    copy_png(&surf.to_png_bytes()?, copy_cmd)
-}
-
 pub fn copy_png(png: &[u8], copy_cmd: Option<&str>) -> Result<(), String> {
     let mut child = if let Some(cmd) = copy_cmd {
         Command::new("sh")

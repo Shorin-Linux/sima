@@ -3,6 +3,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use wayland_backend::client::WaylandError;
 use wayland_client::protocol::{
@@ -14,6 +15,10 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::{self, Shape as WpShape},
     wp_cursor_shape_manager_v1,
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
@@ -67,6 +72,8 @@ pub enum WlEvent {
         sym: u32,
         utf8: String,
         pressed: bool,
+        /// Sent again because the key is still held.
+        repeat: bool,
         ctrl: bool,
         shift: bool,
         alt: bool,
@@ -75,7 +82,39 @@ pub enum WlEvent {
     ImeCommit(String),
 }
 
+/// Window area in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+impl Region {
+    pub const FULL: Region = Region { x0: 0.0, y0: 0.0, x1: f64::INFINITY, y1: f64::INFINITY };
+
+    pub fn union(self, o: Region) -> Region {
+        Region {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
+
+    /// Outward-rounded buffer rectangle `(x, y, w, h)`.
+    fn to_buffer(self, scale: f64, w: u32, h: u32) -> (i32, i32, i32, i32) {
+        let lo = |v: f64, max: u32| (v * scale).floor().clamp(0.0, max as f64) as i32;
+        let hi = |v: f64, max: u32| (v * scale).ceil().clamp(0.0, max as f64) as i32;
+        let (x, y) = (lo(self.x0, w), lo(self.y0, h));
+        (x, y, (hi(self.x1, w) - x).max(0), (hi(self.y1, h) - y).max(0))
+    }
+}
+
 struct ShmSlot {
+    /// What changed on screen since this buffer was last drawn.
+    stale: Option<Region>,
     ptr: *mut u8,
     size: usize,
     width: u32,
@@ -136,6 +175,7 @@ impl ShmSlot {
         // wl_buffer retains the pool, and mmap stays valid after fd is closed.
         pool.destroy();
         Ok(Self {
+            stale: Some(Region::FULL),
             ptr: ptr.cast(),
             size,
             width,
@@ -167,6 +207,11 @@ struct SeatEntry {
     pointer_inside: bool,
     current_cursor: Option<CursorShape>,
     ime_enabled: bool,
+    ime_rect: Option<(i32, i32, i32, i32)>,
+    /// The key being held and when it repeats next.
+    repeat: Option<(u32, Instant)>,
+    /// Repeats per second, and milliseconds before the first.
+    rate: (u64, u64),
 }
 
 impl SeatEntry {
@@ -182,6 +227,21 @@ impl SeatEntry {
             pointer_inside: false,
             current_cursor: None,
             ime_enabled: false,
+            ime_rect: None,
+            repeat: None,
+            rate: (25, 600),
+        }
+    }
+
+    fn key_event(&self, key: u32, pressed: bool, repeat: bool) -> WlEvent {
+        WlEvent::Key {
+            sym: self.xkb.key_sym(key),
+            utf8: if pressed { self.xkb.key_utf8(key) } else { String::new() },
+            pressed,
+            repeat,
+            ctrl: self.xkb.ctrl(),
+            shift: self.xkb.shift(),
+            alt: self.xkb.alt(),
         }
     }
 }
@@ -193,6 +253,10 @@ pub struct WlState {
     decoration_mgr: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     cursor_shape_mgr: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     text_input_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    fractional_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    /// Present when buffers may use any size, which enables true fractional scaling.
+    viewport: Option<wp_viewport::WpViewport>,
     seats: Vec<SeatEntry>,
 
     surface: Option<wl_surface::WlSurface>,
@@ -213,7 +277,7 @@ pub struct WlState {
 
     pub width: u32,
     pub height: u32,
-    pub scale: i32,
+    pub scale: f64,
     pub frame_pending: bool,
     events: Vec<WlEvent>,
 }
@@ -227,6 +291,9 @@ impl WlState {
             decoration_mgr: None,
             cursor_shape_mgr: None,
             text_input_mgr: None,
+            fractional_mgr: None,
+            viewporter: None,
+            viewport: None,
             seats: Vec::new(),
             surface: None,
             xdg_surface: None,
@@ -240,9 +307,17 @@ impl WlState {
             ime_pending_commit: None,
             width: init_w,
             height: init_h,
-            scale: 1,
+            scale: 1.0,
             frame_pending: false,
             events: Vec::with_capacity(16),
+        }
+    }
+
+    fn set_scale(&mut self, scale: f64) {
+        let scale = scale.max(1.0);
+        if scale != self.scale {
+            self.scale = scale;
+            self.events.push(WlEvent::ScaleChanged);
         }
     }
 }
@@ -289,6 +364,12 @@ impl WaylandWindow {
             .ok_or("合成器缺少 xdg_wm_base")?;
 
         let surface = compositor.create_surface(&qh, ());
+        // Without these the compositor asks for the next whole scale, e.g. 2x on a 1.3x
+        // screen, and shrinks the result: more than twice the pixels, and blurrier.
+        if let (Some(mgr), Some(vp)) = (&state.fractional_mgr, &state.viewporter) {
+            mgr.get_fractional_scale(&surface, &qh, ());
+            state.viewport = Some(vp.get_viewport(&surface, &qh, ()));
+        }
         let xdg_surf = wm_base.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg_surf.get_toplevel(&qh, ());
         toplevel.set_title(title.to_string());
@@ -364,11 +445,12 @@ impl WaylandWindow {
     }
 
     fn buffer_size(&self) -> Result<(u32, u32), String> {
-        let scale = self.state.scale.max(1) as u32;
-        let physical = |n: u32| n.max(1).checked_mul(scale).ok_or("Wayland 窗口尺寸溢出");
+        let physical = |n: u32| {
+            let px = (n.max(1) as f64 * self.state.scale).round();
+            if px <= i32::MAX as f64 { Ok(px as u32) } else { Err("Wayland 窗口尺寸溢出") }
+        };
         Ok((physical(self.width())?, physical(self.height())?))
     }
-
 
     pub fn set_title(&self, title: &str) {
         if let Some(tl) = self.state.xdg_toplevel.as_ref() {
@@ -400,6 +482,11 @@ impl WaylandWindow {
                 continue;
             };
             if enabled {
+                // The input method answers every commit, so only tell it news.
+                if entry.ime_enabled && entry.ime_rect == cursor_rect {
+                    continue;
+                }
+                entry.ime_rect = cursor_rect;
                 if !entry.ime_enabled {
                     ti.enable();
                     ti.set_content_type(
@@ -426,13 +513,15 @@ impl WaylandWindow {
     }
 
     /// Render a frame directly into an ARGB32 Wayland SHM buffer via Cairo and commit it.
-    pub fn present<F>(&mut self, draw: F) -> Result<(), String>
+    /// `damage` is what changed since the previous frame; drawing is clipped to what this
+    /// particular buffer is missing.
+    pub fn present<F>(&mut self, damage: Region, draw: F) -> Result<(), String>
     where
         F: FnOnce(&Context, f64, f64),
     {
         let logical_w = self.state.width.max(1);
         let logical_h = self.state.height.max(1);
-        let scale = self.state.scale.max(1);
+        let scale = self.state.scale;
         let (phys_w, phys_h) = self.buffer_size()?;
 
         let shm = self.state.shm.as_ref().ok_or("缺少 wl_shm")?;
@@ -447,27 +536,34 @@ impl WaylandWindow {
             self.slots[idx] = Some(ShmSlot::new(shm, &self.qh, phys_w, phys_h)?);
         }
 
+        for slot in self.slots.iter_mut().flatten() {
+            slot.stale = Some(slot.stale.map_or(damage, |r| r.union(damage)));
+        }
         let slot = self.slots[idx].as_mut().unwrap();
+        let (cx, cy, cw, ch) = slot.stale.take().unwrap_or(damage).to_buffer(scale, phys_w, phys_h);
         {
             let surf = unsafe { Surface::for_data(slot.ptr, phys_w, phys_h, slot.stride) }
                 .ok_or("无法为 SHM 缓冲区创建 Cairo Surface")?;
             let cr = surf.context();
-            if scale > 1 {
-                cr.scale(scale as f64, scale as f64);
-            }
+            // Whole buffer pixels, so the clip never blends an edge.
+            cr.clip_rect(cx as f64, cy as f64, cw as f64, ch as f64);
+            cr.scale(scale, scale);
             draw(&cr, logical_w as f64, logical_h as f64);
             drop(cr);
             surf.flush();
         }
 
         let surface = self.state.surface.as_ref().ok_or("缺少 wl_surface")?;
-        if surface.version() >= 3 {
-            surface.set_buffer_scale(scale);
+        if let Some(vp) = &self.state.viewport {
+            vp.set_destination(logical_w as i32, logical_h as i32);
+        } else if surface.version() >= 3 {
+            surface.set_buffer_scale(scale as i32);
         }
         slot.busy.store(true, Ordering::Release);
         surface.attach(Some(&slot.buffer), 0, 0);
         if surface.version() >= 4 {
-            surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+            let (x, y, w, h) = damage.to_buffer(scale, phys_w, phys_h);
+            surface.damage_buffer(x, y, w, h);
         } else {
             surface.damage(0, 0, logical_w as i32, logical_h as i32);
         }
@@ -480,6 +576,11 @@ impl WaylandWindow {
 
     /// Poll for Wayland events, blocking up to `timeout_ms` (`-1` = wait forever, `0` = non-blocking).
     pub fn poll_events(&mut self, timeout_ms: i32, dialog_fd: Option<BorrowedFd<'_>>) -> Result<Vec<WlEvent>, String> {
+        let next = self.state.seats.iter().filter_map(|s| s.repeat).map(|r| r.1).min();
+        let timeout_ms = next.map_or(timeout_ms, |at| {
+            let ms = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
+            if timeout_ms < 0 { ms } else { ms.min(timeout_ms) }
+        });
         let dispatched = self.queue
             .dispatch_pending(&mut self.state)
             .map_err(|e| format!("Wayland 事件分发错误: {e}"))?;
@@ -522,6 +623,19 @@ impl WaylandWindow {
             self.queue
                 .dispatch_pending(&mut self.state)
                 .map_err(|e| format!("Wayland 事件分发错误: {e}"))?;
+        }
+
+        // After reading, so a release that already arrived stops it first.
+        let now = Instant::now();
+        for i in 0..self.state.seats.len() {
+            let seat = &mut self.state.seats[i];
+            if let Some((key, at)) = seat.repeat
+                && at <= now
+            {
+                seat.repeat = Some((key, now + Duration::from_millis(1000 / seat.rate.0.max(1))));
+                let ev = seat.key_event(key, true, true);
+                self.state.events.push(ev);
+            }
         }
 
         // After shrinking a window, even rarely used slots must let go of
@@ -579,8 +693,52 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                 "zwp_text_input_manager_v3" => {
                     state.text_input_mgr = Some(registry.bind(name, 1, qh, ()));
                 }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_mgr = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_viewporter" => {
+                    state.viewporter = Some(registry.bind(name, 1, qh, ()));
+                }
                 _ => {}
             }
+        }
+    }
+}
+
+macro_rules! ignore_events {
+    ($($proxy:ty),* $(,)?) => {$(
+        impl Dispatch<$proxy, ()> for WlState {
+            fn event(
+                _: &mut Self,
+                _: &$proxy,
+                _: <$proxy as Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+    )*};
+}
+
+ignore_events!(
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_viewporter::WpViewporter,
+    wp_viewport::WpViewport,
+);
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            // The protocol counts in 120ths.
+            state.set_scale(scale as f64 / 120.0);
         }
     }
 }
@@ -660,12 +818,10 @@ impl Dispatch<wl_surface::WlSurface, ()> for WlState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_surface::Event::PreferredBufferScale { factor } = event {
-            let factor = factor.max(1);
-            if factor != state.scale {
-                state.scale = factor;
-                state.events.push(WlEvent::ScaleChanged);
-            }
+        if let wl_surface::Event::PreferredBufferScale { factor } = event
+            && state.viewport.is_none()
+        {
+            state.set_scale(factor as f64);
         }
     }
 }
@@ -919,21 +1075,23 @@ impl Dispatch<wl_keyboard::WlKeyboard, usize> for WlState {
                 ..
             } => {
                 let pressed = kstate == wl_keyboard::KeyState::Pressed;
-                let sym = entry.xkb.key_sym(key);
-                let utf8 = if pressed {
-                    entry.xkb.key_utf8(key)
-                } else {
-                    String::new()
-                };
-                let ev = WlEvent::Key {
-                    sym,
-                    utf8,
-                    pressed,
-                    ctrl: entry.xkb.ctrl(),
-                    shift: entry.xkb.shift(),
-                    alt: entry.xkb.alt(),
-                };
+                if pressed {
+                    // A rate of 0 turns repeating off.
+                    if entry.rate.0 > 0 && entry.xkb.repeats(key) {
+                        entry.repeat = Some((key, Instant::now() + Duration::from_millis(entry.rate.1)));
+                    }
+                } else if entry.repeat.is_some_and(|r| r.0 == key) {
+                    entry.repeat = None;
+                }
+                let ev = entry.key_event(key, pressed, false);
                 state.events.push(ev);
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                entry.rate = (rate.max(0) as u64, delay.max(0) as u64);
+                entry.repeat = None;
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                entry.repeat = None;
             }
             _ => {}
         }
@@ -980,5 +1138,21 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WlState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regions_round_outward_and_stay_inside_the_buffer() {
+        let r = Region { x0: 10.1, y0: -5.0, x1: 20.2, y1: 700.0 };
+        assert_eq!(r.to_buffer(1.5, 300, 200), (15, 0, 16, 200));
+        assert_eq!(Region::FULL.to_buffer(1.3, 300, 200), (0, 0, 300, 200));
+        assert_eq!(r.union(Region::FULL).to_buffer(1.0, 300, 200), (0, 0, 300, 200));
+        // Entirely off screen
+        let r = Region { x0: 900.0, y0: 0.0, x1: 950.0, y1: 10.0 };
+        assert_eq!(r.to_buffer(1.0, 300, 200).2, 0);
     }
 }

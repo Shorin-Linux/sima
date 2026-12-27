@@ -2,6 +2,7 @@ mod canvas;
 mod cli;
 mod ffi;
 mod io;
+mod png;
 mod theme;
 mod ui;
 mod wayland;
@@ -11,7 +12,7 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use canvas::{Annotation, Canvas, PRESET_COLORS, Preview, Pt, Tool, draw_annotation, snap_angle, snap_square};
+use canvas::{Annotation, Canvas, PRESET_COLORS, Preview, Pt, Tool, draw_annotation, painted_bounds, snap_angle, snap_square, text_backing};
 use cli::{Config, ParseResult, parse_args, resolve_output_path};
 use ffi::{Context, Surface};
 use theme::{Rgba, Theme};
@@ -19,7 +20,7 @@ use ui::{
     ContextMenu, MAX_FONT, MAX_STROKE, MIN_FONT, MIN_STROKE, MenuAction, ToolbarLayout, UiAction,
     draw_context_menu, draw_toast, draw_toolbar, slider_track_span, t_to_size,
 };
-use wayland::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorShape, WaylandWindow, WlEvent};
+use wayland::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorShape, Region, WaylandWindow, WlEvent};
 
 // Standard XKB keysyms
 const XK_BACKSPACE: u32 = 0xff08;
@@ -35,6 +36,8 @@ struct View {
     pan_x: f64,
     pan_y: f64,
     fitted: bool,
+    /// The user zoomed or panned, so resizing must keep their view.
+    moved: bool,
 }
 
 impl View {
@@ -44,6 +47,7 @@ impl View {
             pan_x: 0.0,
             pan_y: 0.0,
             fitted: false,
+            moved: false,
         }
     }
 
@@ -57,6 +61,7 @@ impl View {
         self.pan_x = (win_w - img_w * self.zoom) * 0.5;
         self.pan_y = pad_top + (avail_h - img_h * self.zoom) * 0.5;
         self.fitted = true;
+        self.moved = false;
     }
 
     fn screen_to_img(&self, sx: f64, sy: f64) -> Pt {
@@ -74,6 +79,7 @@ impl View {
         self.pan_x = sx - (sx - self.pan_x) * ratio;
         self.pan_y = sy - (sy - self.pan_y) * ratio;
         self.zoom = new_z;
+        self.moved = true;
     }
 }
 
@@ -123,14 +129,17 @@ struct App {
     saved_path: Option<PathBuf>,
     last_save_dir: Option<PathBuf>,
     initial_state: io::SavedState,
-    exit_png: Option<Vec<u8>>,
+    png: Option<Vec<u8>>,
     save_dialog: Option<io::SaveDialog>,
     has_copied: bool,
 
     // Toast & lifecycle
     toast: Option<(String, Instant)>,
     last_theme_check: Instant,
+    /// The whole window needs a redraw.
     dirty: bool,
+    /// Only this area does.
+    region: Option<Region>,
     should_exit: bool,
 }
 
@@ -179,12 +188,13 @@ impl App {
             saved_path: None,
             last_save_dir: cached.last_save_dir.clone(),
             initial_state: cached,
-            exit_png: None,
+            png: None,
             save_dialog: None,
             has_copied: false,
             toast: None,
             last_theme_check: Instant::now(),
             dirty: true,
+            region: None,
             should_exit: false,
         }
     }
@@ -208,12 +218,58 @@ impl App {
         self.invalidate_foreground();
     }
 
+    fn mark(&mut self, r: Region) {
+        self.region = Some(self.region.map_or(r, |old| old.union(r)));
+    }
+
+    /// Redraw the toolbar, its shadow and the tooltip above it.
+    fn mark_toolbar(&mut self, win_w: f64, win_h: f64) {
+        let y0 = self.toolbar(win_w, win_h).bar_y - 60.0;
+        self.mark(Region { x0: 0.0, y0, x1: win_w, y1: win_h });
+    }
+
+    /// Redraw the area of the annotation being drawn.
+    fn mark_active(&mut self) {
+        let Some(ann) = &self.canvas.active else { return };
+        let (x0, y0, x1, y1) = painted_bounds(ann, self.canvas.crop, &self.theme.font_family);
+        // Scaling samples neighbouring pixels.
+        let pad = 2.0 + self.view.zoom;
+        let (x0, y0) = self.view.img_to_screen(Pt::new(x0, y0));
+        let (x1, y1) = self.view.img_to_screen(Pt::new(x1, y1));
+        self.mark(Region { x0: x0 - pad, y0: y0 - pad, x1: x1 + pad, y1: y1 + pad });
+    }
+
+    /// The crop being dragged: its pixels, and where they are on screen as `(x0, y0, x1, y1)`.
+    fn crop_frame(&self) -> Option<(canvas::CropRect, (f64, f64, f64, f64))> {
+        let (a, b) = self.canvas.pending_crop?;
+        let (iw, ih) = self.canvas.img_size();
+        let r = canvas::CropRect::span(a, b, iw, ih);
+        let (x0, y0) = self.view.img_to_screen(Pt::new(r.x as f64, r.y as f64));
+        let (x1, y1) = self.view.img_to_screen(Pt::new((r.x + r.w) as f64, (r.y + r.h) as f64));
+        Some((r, (x0, y0, x1, y1)))
+    }
+
+    /// Redraw the crop frame and its size label, which may be wider than the frame.
+    fn mark_crop(&mut self, win_w: f64) {
+        let Some((_, (x0, y0, x1, y1))) = self.crop_frame() else { return };
+        self.mark(Region { x0: x0.min(win_w - 170.0) - 4.0, y0: y0 - 40.0, x1: x1.max(x0.max(8.0) + 170.0) + 4.0, y1: y1.max(48.0) + 4.0 });
+    }
+
+    /// The text being typed and where it goes: the text with its preedit, its place and its size on screen.
+    fn editor_text(&self) -> Option<(String, (f64, f64), f64)> {
+        let te = self.text_edit.as_ref()?;
+        let crop = self.canvas.crop;
+        let at = self.view.img_to_screen(Pt::new(te.pos.x - crop.x as f64, te.pos.y - crop.y as f64));
+        Some((format!("{}{}", te.text, te.preedit), at, (te.size * self.view.zoom).max(10.0)))
+    }
+
     fn invalidate_foreground(&mut self) {
         if let Some(patch) = &mut self.drag_patch && let Some(image) = self.cached_cropped.take() {
             patch.stage(image);
         }
         self.preview = None;
         self.cached_cropped = None;
+        self.png = None;
         self.has_copied = false;
         self.dirty = true;
     }
@@ -226,6 +282,7 @@ impl App {
             let ann = self.canvas.annotations.last().unwrap();
             draw_annotation(surf, ann, -(crop.x as f64), -(crop.y as f64), &self.theme.font_family);
         }
+        self.png = None;
         self.has_copied = false;
         self.dirty = true;
     }
@@ -339,7 +396,7 @@ impl App {
         };
         if next != self.last_hover_action {
             self.last_hover_action = next;
-            self.dirty = true;
+            self.mark_toolbar(ww, wh);
         }
     }
 
@@ -383,15 +440,11 @@ impl App {
         win.set_ime(false, None);
     }
 
+    /// Tells the input method where the caret is, so its window opens beside it.
     fn update_ime_rect(&self, win: &mut WaylandWindow) {
-        if let Some(te) = self.text_edit.as_ref() {
-            let img_pt = Pt::new(
-                te.pos.x - self.canvas.crop.x as f64,
-                te.pos.y - self.canvas.crop.y as f64,
-            );
-            let (sx, sy) = self.view.img_to_screen(img_pt);
-            let h = (te.size * self.view.zoom).clamp(16.0, 120.0) as i32;
-            win.set_ime(true, Some((sx.round() as i32, sy.round() as i32, 2, h)));
+        if let Some((text, (sx, sy), size)) = self.editor_text() {
+            let (x, y, h) = caret(&text, size, |t| ffi::measure_text_standalone(t, &self.theme.font_family, size));
+            win.set_ime(true, Some(((sx + x).round() as i32, (sy + y).round() as i32, 2, h.round() as i32)));
         }
     }
 
@@ -424,11 +477,24 @@ impl App {
         }
     }
 
+    /// Encodes the picture, unless it hasn't changed since the last time.
+    fn encode(&mut self) -> Result<&[u8], String> {
+        if self.png.is_none() {
+            self.prepare_drag();
+            let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
+            self.png = Some(surf.to_png_bytes()?);
+        }
+        Ok(self.png.as_deref().unwrap_or_default())
+    }
+
+    fn copy_png(&mut self) -> Result<(), String> {
+        let command = self.cfg.copy_command.clone();
+        io::copy_png(self.encode()?, command.as_deref())
+    }
+
     fn do_copy(&mut self, win: &mut WaylandWindow) {
         self.commit_text_edit(win);
-        self.prepare_drag();
-        let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
-        match io::copy_surface(surf, self.cfg.copy_command.as_deref()) {
+        match self.copy_png() {
             Ok(()) => {
                 self.has_copied = true;
                 io::notify(self.cfg.disable_notifications, "sima", "已复制标注图片到剪贴板");
@@ -443,26 +509,15 @@ impl App {
 
     fn copy_on_exit_if_needed(&mut self, win: &mut WaylandWindow) {
         self.commit_text_edit(win);
-        if self.has_copied {
-            return;
-        }
-        if let Some(png) = self.exit_png.take() {
-            self.has_copied = io::copy_png(&png, self.cfg.copy_command.as_deref()).is_ok();
-            return;
-        }
-        self.prepare_drag();
-        let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
-        if io::copy_surface(surf, self.cfg.copy_command.as_deref()).is_ok() {
-            self.has_copied = true;
+        if !self.has_copied {
+            self.has_copied = self.copy_png().is_ok();
         }
     }
 
     fn save_to_path(&mut self, path: &Path, win: &mut WaylandWindow) {
         self.commit_text_edit(win);
-        self.prepare_drag();
-        let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
-        match io::save_surface(surf, path) {
-            Ok(png) => {
+        match self.encode().and_then(|png| io::save_png(png, path)) {
+            Ok(()) => {
                 self.saved_path = Some(path.to_owned());
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
@@ -479,8 +534,6 @@ impl App {
                     &format!("已保存到 {}", path.display()),
                 );
                 if self.cfg.early_exit {
-                    // Auto-copy on exit uses this exact PNG without a second encode.
-                    self.exit_png = Some(png);
                     self.should_exit = true;
                 } else {
                     self.show_toast(format!("已保存: {display}"));
@@ -640,7 +693,8 @@ impl App {
                 if self.last_win_size == Some((w, h)) && self.context_menu.is_none() {
                     return;
                 }
-                if !self.view.fitted {
+                // Compositors often resize right after mapping. Follow until the view is touched.
+                if !self.view.moved {
                     let (iw, ih) = self.canvas.img_size();
                     let reserve = self.bottom_reserve(w, h);
                     self.view.fit(w, h, iw as f64, ih as f64, reserve);
@@ -675,6 +729,7 @@ impl App {
                     self.view.pan_x += x - self.pan_last.0;
                     self.view.pan_y += y - self.pan_last.1;
                     self.pan_last = (x, y);
+                    self.view.moved = true;
                     self.dirty = true;
                     return;
                 }
@@ -687,7 +742,7 @@ impl App {
                     return;
                 }
                 if self.left_down {
-                    self.on_left_drag(x, y);
+                    self.on_left_drag(x, y, ww);
                 } else {
                     self.update_hover_dirty(x, y, ww, wh);
                 }
@@ -704,10 +759,8 @@ impl App {
                     }
                     BTN_RIGHT => {
                         if pressed {
-                            if self.canvas.pending_crop.is_some() {
-                                self.canvas.pending_crop = None;
-                                self.dirty = true;
-                            } else {
+                            // While drawing it takes back what's being drawn.
+                            if !self.cancel_drawing() && !self.left_down {
                                 self.commit_text_edit(win);
                                 self.context_menu = Some(ContextMenu::open(
                                     px,
@@ -762,10 +815,14 @@ impl App {
                 sym,
                 utf8,
                 pressed,
+                repeat,
                 ctrl,
                 shift,
                 alt,
             } => {
+                if repeat && !repeats(sym, ctrl, alt, self.text_edit.is_some()) {
+                    return;
+                }
                 self.shift_down = shift;
                 if sym == XK_SPACE {
                     self.space_down = pressed;
@@ -947,7 +1004,18 @@ impl App {
         }
     }
 
-    fn on_left_drag(&mut self, px: f64, py: f64) {
+    /// Drops the shape or crop being drawn. False when there is none.
+    fn cancel_drawing(&mut self) -> bool {
+        if self.canvas.active.take().is_none() && self.canvas.pending_crop.take().is_none() {
+            return false;
+        }
+        self.preview = None;
+        self.left_down = false;
+        self.dirty = true;
+        true
+    }
+
+    fn on_left_drag(&mut self, px: f64, py: f64, ww: f64) {
         let base_pt = self.screen_to_base(px, py);
         let img_pt = self.view.screen_to_img(px, py);
 
@@ -969,11 +1037,15 @@ impl App {
         }
 
         if let Some((a, _)) = self.canvas.pending_crop {
+            self.mark_crop(ww);
             self.canvas.pending_crop = Some((a, img_pt));
-            self.dirty = true;
+            self.mark_crop(ww);
             return;
         }
 
+        let before = self.region;
+        self.mark_active();
+        let mut changed = false;
         if let Some(ann) = self.canvas.active.as_mut() {
             match ann {
                 Annotation::Brush { points, .. } | Annotation::Highlighter { points, .. } => {
@@ -981,21 +1053,26 @@ impl App {
                         && (last.x - base_pt.x).hypot(last.y - base_pt.y) >= 1.5
                     {
                         points.push(base_pt);
-                        self.dirty = true;
+                        changed = true;
                     }
                 }
                 Annotation::Arrow { start, end, .. } | Annotation::Line { start, end, .. } => {
                     *end = if self.shift_down { snap_angle(*start, base_pt) } else { base_pt };
-                    self.dirty = true;
+                    changed = true;
                 }
                 Annotation::Rect { start, end, .. }
                 | Annotation::Ellipse { start, end, .. }
                 | Annotation::Mosaic { start, end, .. } => {
                     *end = if self.shift_down { snap_square(*start, base_pt) } else { base_pt };
-                    self.dirty = true;
+                    changed = true;
                 }
                 _ => {}
             }
+        }
+        if changed {
+            self.mark_active();
+        } else {
+            self.region = before;
         }
     }
 
@@ -1119,9 +1196,7 @@ impl App {
 
         match sym {
             XK_ESCAPE => {
-                if self.canvas.pending_crop.is_some() {
-                    self.canvas.pending_crop = None;
-                    self.dirty = true;
+                if self.cancel_drawing() {
                 } else if self.canvas.selected.is_some() {
                     self.canvas.selected = None;
                     self.dirty = true;
@@ -1182,14 +1257,8 @@ impl App {
         let draw_h = ih as f64 * self.view.zoom;
 
         // Subtle canvas shadow
-        cr.fill_rounded_rect(
-            self.view.pan_x - 2.0,
-            self.view.pan_y + 4.0,
-            draw_w + 4.0,
-            draw_h + 2.0,
-            4.0,
-            Rgba(0, 0, 0, if self.theme.dark { 95 } else { 32 }),
-        );
+        let shade = if self.theme.dark { 90 } else { 36 };
+        cr.shadow(self.view.pan_x, self.view.pan_y, draw_w, draw_h, 1.0, 16.0, shade);
 
         self.prepare_drag();
         let font = &self.theme.font_family;
@@ -1234,16 +1303,9 @@ impl App {
         }
 
         // Live text editor preview + caret
-        if let Some(te) = self.text_edit.as_ref() {
-            let ox = self.canvas.crop.x as f64;
-            let oy = self.canvas.crop.y as f64;
-            let (sx, sy) = self.view.img_to_screen(Pt::new(te.pos.x - ox, te.pos.y - oy));
-            let px_size = (te.size * self.view.zoom).max(10.0);
-            let display = if te.preedit.is_empty() {
-                te.text.clone()
-            } else {
-                format!("{}{}", te.text, te.preedit)
-            };
+        if let Some(te) = self.text_edit.as_ref()
+            && let Some((display, (sx, sy), px_size)) = self.editor_text()
+        {
             let (tw, th) = if display.is_empty() {
                 (0.0, px_size * 1.25)
             } else {
@@ -1253,25 +1315,23 @@ impl App {
             let box_h = th.max(px_size * 1.25) + 8.0;
 
             if te.with_bg {
-                cr.fill_rounded_rect(sx - 6.0, sy - 4.0, box_w, box_h, 6.0, Rgba(18, 20, 26, 210));
+                cr.fill_rounded_rect(sx - 6.0, sy - 4.0, box_w, box_h, 6.0, text_backing(te.color));
             }
             cr.stroke_rounded_rect(sx - 6.0, sy - 4.0, box_w, box_h, 6.0, 1.3, self.theme.accent);
             if !display.is_empty() {
                 cr.draw_text(&display, sx, sy, &self.theme.font_family, px_size, te.color);
             }
             // Caret line
-            let caret_x = sx + tw + 1.0;
+            let (cx, cy, ch) = caret(&display, px_size, |t| cr.measure_text(t, &self.theme.font_family, px_size));
             cr.set_color(self.theme.accent);
             cr.set_line_width(1.8);
-            cr.move_to(caret_x, sy + 1.0);
-            cr.line_to(caret_x, sy + th.max(px_size * 1.15));
+            cr.move_to(sx + cx + 1.0, sy + cy + 1.0);
+            cr.line_to(sx + cx + 1.0, sy + cy + ch - 1.0);
             cr.stroke();
         }
 
         // Pending crop overlay
-        if let Some((a, b)) = self.canvas.pending_crop {
-            let (sx0, sy0) = self.view.img_to_screen(Pt::new(a.x.min(b.x), a.y.min(b.y)));
-            let (sx1, sy1) = self.view.img_to_screen(Pt::new(a.x.max(b.x), a.y.max(b.y)));
+        if let Some((r, (sx0, sy0, sx1, sy1))) = self.crop_frame() {
             let rw = (sx1 - sx0).max(1.0);
             let rh = (sy1 - sy0).max(1.0);
             cr.save();
@@ -1284,9 +1344,7 @@ impl App {
             cr.restore();
 
             cr.stroke_rounded_rect(sx0, sy0, rw, rh, 1.0, 1.6, self.theme.accent);
-            let cw = (a.x - b.x).abs().round() as u32;
-            let ch = (a.y - b.y).abs().round() as u32;
-            let badge = format!("{cw} × {ch}");
+            let badge = format!("{} × {}", r.w, r.h);
             let (bw, bh) = cr.measure_text(&badge, &self.theme.font_family, 11.5);
             let bx = sx0.clamp(8.0, (win_w - bw - 20.0).max(8.0));
             let by = (sy0 - bh - 12.0).max(8.0);
@@ -1312,6 +1370,27 @@ impl App {
         {
             draw_toast(cr, msg, &self.theme, win_w);
         }
+    }
+}
+
+/// Where the caret goes after `text`, as x, y and height from its corner. `measure` sizes text.
+fn caret(text: &str, size: f64, measure: impl Fn(&str) -> (f64, f64)) -> (f64, f64, f64) {
+    if text.is_empty() {
+        return (0.0, 0.0, size * 1.25);
+    }
+    let last = text.rsplit('\n').next().unwrap_or_default();
+    let h = measure(text).1 / text.split('\n').count() as f64;
+    (if last.is_empty() { 0.0 } else { measure(last).0 }, measure(text).1 - h, h)
+}
+
+/// What a held key may do again and again. The rest, like copying, happens once.
+fn repeats(sym: u32, ctrl: bool, alt: bool, typing: bool) -> bool {
+    match sym {
+        _ if alt => false,
+        _ if ctrl => matches!(sym, 0x007a | 0x005a | 0x0079 | 0x0059),
+        XK_ESCAPE | XK_RETURN | XK_KP_ENTER | XK_TAB => false,
+        _ if typing => true,
+        _ => matches!(sym, 0x005b | 0x005d | 0x002d | 0x003d | 0x002b),
     }
 }
 
@@ -1417,24 +1496,31 @@ fn main() {
             }
         }
 
+        // Typing moves the caret
+        if had_input && app.dirty {
+            app.update_ime_rect(&mut win);
+        }
+
         // Update compositor cursor shape per region
-        if had_input || app.dirty {
+        if had_input || app.dirty || app.region.is_some() {
             let cursor = app.compute_cursor(win.width() as f64, win.height() as f64);
             win.set_cursor(cursor);
         }
 
         // Update window title if crop changed
-        if app.dirty && win.can_present() {
+        if (app.dirty || app.region.is_some()) && win.can_present() {
             let (cw, ch) = app.canvas.img_size();
             if title_size != (cw, ch) {
                 win.set_title(&format!("sima — {} ({cw}×{ch})", app.title_base));
                 title_size = (cw, ch);
             }
-            if let Err(e) = win.present(|cr, w, h| app.render(cr, w, h)) {
+            let damage = if app.dirty { Region::FULL } else { app.region.unwrap_or(Region::FULL) };
+            if let Err(e) = win.present(damage, |cr, w, h| app.render(cr, w, h)) {
                 eprintln!("sima: 渲染失败: {e}");
                 break;
             }
             app.dirty = false;
+            app.region = None;
         }
     }
 
@@ -1466,8 +1552,8 @@ mod tests {
         app.dragging_ann = Some((1, start));
         app.left_down = true;
         for x in [75., 60., -10., -160., 17.] {
-            app.on_left_drag(x - 1., 25.);
-            app.on_left_drag(x, 25.);
+            app.on_left_drag(x - 1., 25., 400.);
+            app.on_left_drag(x, 25., 400.);
             app.prepare_drag();
             assert!(app.drag_patch.is_some());
             let expected = app.canvas.render_cropped(&app.theme.font_family);
@@ -1477,6 +1563,18 @@ mod tests {
         assert!(app.drag_patch.is_none());
         app.do_undo(800., 600.);
         assert!(app.cached_cropped.is_none());
+    }
+
+    #[test]
+    fn view_refits_on_resize_until_the_user_moves_it() {
+        let mut view = View::new();
+        view.fit(720., 940., 640., 1200., 80.);
+        let first = view.zoom;
+        view.fit(1200., 800., 640., 1200., 80.);
+        assert!(view.zoom < first && !view.moved);
+        assert!(view.pan_y >= 0. && view.pan_y + 1200. * view.zoom <= 720.);
+        view.zoom_at(10., 10., 1.12);
+        assert!(view.moved);
     }
 
     #[test]
@@ -1523,6 +1621,22 @@ mod tests {
     }
 
     #[test]
+    fn caret_follows_the_last_line() {
+        let measure = |t: &str| (t.split('\n').map(|l| l.len()).max().unwrap_or(0) as f64 * 10.0, t.split('\n').count() as f64 * 20.0);
+        assert_eq!(caret("", 16.0, measure), (0.0, 0.0, 20.0));
+        assert_eq!(caret("hello", 16.0, measure), (50.0, 0.0, 20.0));
+        assert_eq!(caret("hello\nab", 16.0, measure), (20.0, 20.0, 20.0));
+        assert_eq!(caret("hello\nab\n", 16.0, measure), (0.0, 40.0, 20.0));
+    }
+
+    #[test]
+    fn only_harmless_keys_repeat() {
+        assert!(repeats(XK_BACKSPACE, false, false, true) && !repeats(XK_BACKSPACE, false, false, false));
+        assert!(repeats(0x7a, true, false, false) && !repeats(0x63, true, false, true));
+        assert!(!repeats(XK_ESCAPE, false, false, true) && !repeats(XK_RETURN, false, false, true));
+    }
+
+    #[test]
     fn selection_preserves_redo_and_drag_creates_one_independent_snapshot() {
         let mut app = App::new(Config::default(), Surface::new(64, 64).unwrap(), String::new());
         let pos = Pt::new(20., 20.);
@@ -1538,10 +1652,10 @@ mod tests {
         let original = app.canvas.annotations[0].clone();
         app.canvas.selected = Some(0);
         app.dragging_ann = Some((0, pos));
-        app.on_left_drag(20., 20.);
+        app.on_left_drag(20., 20., 400.);
         assert!(app.canvas.can_redo());
-        app.on_left_drag(21., 21.);
-        app.on_left_drag(25., 30.);
+        app.on_left_drag(21., 21., 400.);
+        app.on_left_drag(25., 30., 400.);
         assert!(!app.canvas.can_redo());
         assert!(!Rc::ptr_eq(&original, &app.canvas.annotations[0]));
         assert!(app.canvas.undo());
