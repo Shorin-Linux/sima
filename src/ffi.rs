@@ -71,6 +71,8 @@ unsafe extern "C" {
     fn cairo_fill(cr: *mut c_void);
     fn cairo_fill_preserve(cr: *mut c_void);
     fn cairo_clip(cr: *mut c_void);
+    fn cairo_user_to_device(cr: *mut c_void, x: *mut c_double, y: *mut c_double);
+    fn cairo_device_to_user(cr: *mut c_void, x: *mut c_double, y: *mut c_double);
 }
 
 #[link(name = "pangocairo-1.0")]
@@ -321,21 +323,52 @@ impl Context {
 
     /// Soft drop shadow. Only the visible ring is painted, never the area under the panel.
     pub fn shadow(&self, x: f64, y: f64, w: f64, h: f64, r: f64, spread: f64, alpha: u8) {
-        const STEPS: u32 = 10;
         self.save();
         self.set_even_odd();
-        self.set_color(Rgba(0, 0, 0, (alpha as u32).div_ceil(STEPS) as u8));
+        self.set_color(Rgba(0, 0, 0, (alpha as u32).div_ceil(SHADOW_STEPS) as u8));
+        // Below and above the rounded corners the sides are plain strips. Tracing the
+        // whole ring down a tall window takes longer than painting everything else.
+        let top = self.device_row(y + r + spread * 0.25 + 2.0, f64::ceil);
+        let bottom = self.device_row(y + h - r - 2.0, f64::floor);
+        if bottom - top < 64.0 {
+            self.shadow_rings(x, y, w, h, r, spread);
+        } else {
+            let (x0, x1) = (x - spread - 2.0, x + w + spread + 2.0);
+            for (y0, y1) in [(y - spread - 2.0, top), (bottom, y + h + spread * 1.25 + 2.0)] {
+                self.save();
+                self.clip_rect(x0, y0, x1 - x0, y1 - y0);
+                self.shadow_rings(x, y, w, h, r, spread);
+                self.restore();
+            }
+            // One side at a time: Cairo sets up a mask as large as everything in one fill.
+            for g in shadow_growth(spread) {
+                for left in [x - g, x + w - 1.0] {
+                    self.new_path();
+                    self.rectangle(left, top, g + 1.0, bottom - top);
+                    self.fill();
+                }
+            }
+        }
+        self.restore();
+    }
+
+    fn shadow_rings(&self, x: f64, y: f64, w: f64, h: f64, r: f64, spread: f64) {
         let drop = spread * 0.25;
-        for i in 1..=STEPS {
-            let t = i as f64 / STEPS as f64;
-            // Closer rings overlap more, so the shade falls off smoothly.
-            let g = spread * t * t;
+        for g in shadow_growth(spread) {
             self.new_path();
             self.rounded_rect_subpath(x - g, y - g + drop, w + g * 2.0, h + g * 2.0, r + g);
             self.rounded_rect_subpath(x + 1.0, y + 1.0, w - 2.0, h - 2.0, r);
             self.fill();
         }
-        self.restore();
+    }
+
+    /// Move `y` to the edge of a pixel row, so areas split there meet without a seam.
+    fn device_row(&self, y: f64, round: fn(f64) -> f64) -> f64 {
+        let (mut dx, mut dy) = (0.0, y);
+        unsafe { cairo_user_to_device(self.raw, &mut dx, &mut dy) };
+        dy = round(dy);
+        unsafe { cairo_device_to_user(self.raw, &mut dx, &mut dy) };
+        dy
     }
 
     pub fn rounded_rect_path(&self, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -414,6 +447,13 @@ impl Drop for Context {
     fn drop(&mut self) {
         unsafe { cairo_destroy(self.raw) };
     }
+}
+
+const SHADOW_STEPS: u32 = 10;
+
+/// How far each ring of a shadow reaches out. Closer rings overlap more, so the shade falls off smoothly.
+fn shadow_growth(spread: f64) -> impl Iterator<Item = f64> {
+    (1..=SHADOW_STEPS).map(move |i| spread * (i as f64 / SHADOW_STEPS as f64).powi(2))
 }
 
 fn make_font_desc(family: &str, size_px: f64) -> *mut c_void {
@@ -664,4 +704,36 @@ impl Drop for Xkb {
 #[allow(dead_code)]
 fn _keep_null() -> *const c_void {
     null()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_shadow_matches_whole_rings() {
+        for (scale, x, y) in [(1.0, 24.0, 18.0), (1.0, 24.37, 18.61), (1.3, 30.2, 21.7)] {
+            let paint = |whole: bool| {
+                let s = Surface::new(420, 400).unwrap();
+                let cr = s.context();
+                cr.set_color(Rgba(240, 240, 240, 255));
+                cr.paint();
+                cr.scale(scale, scale);
+                let (w, h) = (250.4, 230.3);
+                if whole {
+                    cr.set_even_odd();
+                    cr.set_color(Rgba(0, 0, 0, 90u32.div_ceil(SHADOW_STEPS) as u8));
+                    cr.shadow_rings(x, y, w, h, 1.0, 16.0);
+                } else {
+                    cr.shadow(x, y, w, h, 1.0, 16.0, 90);
+                }
+                drop(cr);
+                s.flush();
+                s.data().to_vec()
+            };
+            let (a, b) = (paint(true), paint(false));
+            let worst = a.iter().zip(&b).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+            assert!(worst <= 2, "scale {scale}: off by {worst}");
+        }
+    }
 }

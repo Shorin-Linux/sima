@@ -33,6 +33,9 @@ pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 pub const BTN_MIDDLE: u32 = 0x112;
 
+/// How long a size must hold before unused buffer memory is given back.
+const RESIZE_SETTLED: Duration = Duration::from_millis(500);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorShape {
     Default,
@@ -115,7 +118,10 @@ impl Region {
 struct ShmSlot {
     /// What changed on screen since this buffer was last drawn.
     stale: Option<Region>,
+    fd: OwnedFd,
+    pool: wl_shm_pool::WlShmPool,
     ptr: *mut u8,
+    /// Bytes mapped, which may exceed what the buffer needs after shrinking.
     size: usize,
     width: u32,
     height: u32,
@@ -125,18 +131,22 @@ struct ShmSlot {
 }
 
 impl ShmSlot {
+    /// Row and total bytes of a buffer.
+    fn layout(width: u32, height: u32) -> Result<(u32, usize), String> {
+        let stride = width.checked_mul(4).ok_or("SHM 行宽溢出")?;
+        let size = stride.checked_mul(height)
+            .filter(|&n| n <= i32::MAX as u32)
+            .ok_or("SHM 缓冲区过大")? as usize;
+        Ok((stride, size))
+    }
+
     fn new(
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<WlState>,
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        let width = width.max(1);
-        let height = height.max(1);
-        let stride = width.checked_mul(4).ok_or("SHM 行宽溢出")?;
-        let size = stride.checked_mul(height)
-            .filter(|&n| n <= i32::MAX as u32)
-            .ok_or("SHM 缓冲区过大")? as usize;
+        let (stride, size) = Self::layout(width, height)?;
         let fd = unsafe {
             let raw = libc::memfd_create(c"sima-shm".as_ptr(), libc::MFD_CLOEXEC);
             if raw < 0 {
@@ -172,10 +182,10 @@ impl ShmSlot {
             qh,
             busy.clone(),
         );
-        // wl_buffer retains the pool, and mmap stays valid after fd is closed.
-        pool.destroy();
         Ok(Self {
             stale: Some(Region::FULL),
+            fd,
+            pool,
             ptr: ptr.cast(),
             size,
             width,
@@ -185,11 +195,45 @@ impl ShmSlot {
             busy,
         })
     }
+
+    /// Give a released slot another size, keeping its memory. Mapping fresh pages for every
+    /// step of an interactive resize costs more than drawing the frame.
+    fn resize(&mut self, qh: &QueueHandle<WlState>, width: u32, height: u32) -> Result<(), String> {
+        let (stride, size) = Self::layout(width, height)?;
+        if size > self.size {
+            let ptr = unsafe {
+                if libc::ftruncate(self.fd.as_raw_fd(), size as libc::off_t) != 0 {
+                    return Err("ftruncate 失败".into());
+                }
+                libc::mremap(self.ptr.cast(), self.size, size, libc::MREMAP_MAYMOVE)
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err("mremap 共享内存失败".into());
+            }
+            self.ptr = ptr.cast();
+            self.size = size;
+            self.pool.resize(size as i32);
+        }
+        self.buffer.destroy();
+        self.buffer = self.pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            wl_shm::Format::Xrgb8888,
+            qh,
+            self.busy.clone(),
+        );
+        (self.width, self.height, self.stride) = (width, height, stride);
+        self.stale = Some(Region::FULL);
+        Ok(())
+    }
 }
 
 impl Drop for ShmSlot {
     fn drop(&mut self) {
         self.buffer.destroy();
+        self.pool.destroy();
         unsafe {
             libc::munmap(self.ptr.cast(), self.size);
         }
@@ -270,6 +314,9 @@ pub struct WlState {
     pending_width: u32,
     pending_height: u32,
     configured: bool,
+    /// A configure was acknowledged, but no commit has applied it yet.
+    ack_pending: bool,
+    resized_at: Instant,
 
     // IME pending state (applied on `done`)
     ime_pending_preedit: Option<String>,
@@ -303,6 +350,8 @@ impl WlState {
             pending_width: init_w,
             pending_height: init_h,
             configured: false,
+            ack_pending: false,
+            resized_at: Instant::now(),
             ime_pending_preedit: None,
             ime_pending_commit: None,
             width: init_w,
@@ -328,6 +377,10 @@ pub struct WaylandWindow {
     qh: QueueHandle<WlState>,
     state: WlState,
     slots: [Option<ShmSlot>; 3],
+    /// A frame drawn ahead of its turn: its slot and damage.
+    ready: Option<(usize, Region)>,
+    /// Buffer size on screen.
+    shown: (u32, u32),
 }
 
 impl WaylandWindow {
@@ -423,6 +476,8 @@ impl WaylandWindow {
             qh,
             state,
             slots: [None, None, None],
+            ready: None,
+            shown: (0, 0),
         })
     }
 
@@ -440,8 +495,12 @@ impl WaylandWindow {
         })
     }
 
+    /// Whether to draw now. A new size is drawn as soon as it is known and shown when its turn
+    /// comes: compositors send the next size right after a commit, so drawing gets the whole
+    /// frame time. Anything else waits, to include the latest input.
     pub fn can_present(&self) -> bool {
-        !self.state.frame_pending && self.available_slot().is_some()
+        (!self.state.frame_pending || self.ready.is_none() && self.buffer_size() != Ok(self.shown))
+            && self.available_slot().is_some()
     }
 
     fn buffer_size(&self) -> Result<(u32, u32), String> {
@@ -512,7 +571,8 @@ impl WaylandWindow {
         }
     }
 
-    /// Render a frame directly into an ARGB32 Wayland SHM buffer via Cairo and commit it.
+    /// Render a frame directly into an ARGB32 Wayland SHM buffer via Cairo, and commit it
+    /// once the previous one was shown.
     /// `damage` is what changed since the previous frame; drawing is clipped to what this
     /// particular buffer is missing.
     pub fn present<F>(&mut self, damage: Region, draw: F) -> Result<(), String>
@@ -529,11 +589,10 @@ impl WaylandWindow {
         // Never overwrite a buffer still held by the compositor.
         let idx = self.available_slot().ok_or("没有可用的 SHM 缓冲区")?;
 
-        let needs_alloc = self.slots[idx]
-            .as_ref()
-            .is_none_or(|s| s.width != phys_w || s.height != phys_h);
-        if needs_alloc {
-            self.slots[idx] = Some(ShmSlot::new(shm, &self.qh, phys_w, phys_h)?);
+        match &mut self.slots[idx] {
+            Some(s) if (s.width, s.height) == (phys_w, phys_h) => {}
+            Some(s) => s.resize(&self.qh, phys_w, phys_h)?,
+            empty => *empty = Some(ShmSlot::new(shm, &self.qh, phys_w, phys_h)?),
         }
 
         for slot in self.slots.iter_mut().flatten() {
@@ -553,6 +612,26 @@ impl WaylandWindow {
             surf.flush();
         }
 
+        self.ready = Some((idx, damage));
+        self.commit_ready()
+    }
+
+    /// Show the frame drawn ahead, if it is its turn.
+    fn commit_ready(&mut self) -> Result<(), String> {
+        if self.state.frame_pending {
+            return Ok(());
+        }
+        let Some((idx, damage)) = self.ready.take() else { return Ok(()) };
+        let (phys_w, phys_h) = self.buffer_size()?;
+        let Some(slot) = &mut self.slots[idx] else { return Ok(()) };
+        if (slot.width, slot.height) != (phys_w, phys_h) {
+            // The size changed again. That marked the window dirty, so a new frame follows.
+            slot.stale = Some(Region::FULL);
+            return Ok(());
+        }
+        let logical_w = self.state.width.max(1);
+        let logical_h = self.state.height.max(1);
+        let scale = self.state.scale;
         let surface = self.state.surface.as_ref().ok_or("缺少 wl_surface")?;
         if let Some(vp) = &self.state.viewport {
             vp.set_destination(logical_w as i32, logical_h as i32);
@@ -570,8 +649,22 @@ impl WaylandWindow {
         let _cb = surface.frame(&self.qh, ());
         self.state.frame_pending = true;
         surface.commit();
+        self.state.ack_pending = false;
+        self.shown = (phys_w, phys_h);
         let _ = self.conn.flush();
         Ok(())
+    }
+
+    /// Apply an acknowledged configure that needs no new frame, such as one that only changes
+    /// the window state. Until the commit, compositors may hold back every further resize.
+    pub fn commit_ack(&mut self) {
+        if self.ready.is_none()
+            && std::mem::take(&mut self.state.ack_pending)
+            && let Some(surface) = &self.state.surface
+        {
+            surface.commit();
+            let _ = self.conn.flush();
+        }
     }
 
     /// Poll for Wayland events, blocking up to `timeout_ms` (`-1` = wait forever, `0` = non-blocking).
@@ -638,14 +731,20 @@ impl WaylandWindow {
             }
         }
 
-        // After shrinking a window, even rarely used slots must let go of
-        // their old mappings as soon as the compositor releases them.
-        let size = self.buffer_size()?;
-        for slot in &mut self.slots {
-            if let Some(s) = slot
-                && (s.width, s.height) != size && !s.busy.load(Ordering::Acquire)
-            {
-                *slot = None;
+        self.commit_ready()?;
+
+        // Once a resize has settled, slots must let go of memory the window no
+        // longer needs. During one, the next frame reuses it.
+        if self.ready.is_none() && self.state.resized_at.elapsed() >= RESIZE_SETTLED {
+            let (w, h) = self.buffer_size()?;
+            let need = ShmSlot::layout(w, h)?.1;
+            for slot in &mut self.slots {
+                if let Some(s) = slot
+                    && ((s.width, s.height) != (w, h) || s.size > need)
+                    && !s.busy.load(Ordering::Acquire)
+                {
+                    *slot = None;
+                }
             }
         }
         Ok(std::mem::take(&mut self.state.events))
@@ -853,8 +952,12 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for WlState {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surf.ack_configure(serial);
             state.configured = true;
+            state.ack_pending = true;
             let w = state.pending_width.max(1);
             let h = state.pending_height.max(1);
+            if (w, h) != (state.width, state.height) {
+                state.resized_at = Instant::now();
+            }
             state.width = w;
             state.height = h;
             state.events.push(WlEvent::Configure { width: w, height: h });

@@ -1521,6 +1521,8 @@ fn main() {
             }
             app.dirty = false;
             app.region = None;
+        } else if !app.dirty {
+            win.commit_ack();
         }
     }
 
