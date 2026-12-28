@@ -1,1 +1,5 @@
 /target
+/packaging/*
+!/packaging/PKGBUILD
+!/packaging/sima.desktop
+!/packaging/sima.svg

@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=sima
+Name[zh_CN]=简洁标注
+Name[zh_TW]=簡潔標註
+GenericName=Image Annotator
+GenericName[zh_CN]=图片标注
+GenericName[zh_TW]=圖片標註
+Comment=Annotate the image in the clipboard
+Comment[zh_CN]=标注剪贴板里的图片
+Comment[zh_TW]=標註剪貼簿裡的圖片
+Keywords=sima;screenshot;annotate;
+Exec=sima %f
+Icon=sima
+Terminal=false
+Categories=Graphics;2DGraphics;
+StartupWMClass=sima

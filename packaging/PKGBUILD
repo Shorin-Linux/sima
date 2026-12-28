@@ -1,0 +1,50 @@
+# Maintainer: shorin
+pkgname=sima
+pkgver=0.1.0.r14.gcecfbd8
+pkgrel=1
+pkgdesc='Ultra-lightweight, Wayland-native screenshot and image annotator'
+arch=('x86_64')
+url='https://github.com/Shorin-Linux/sima'
+# The project has no license file yet.
+license=('custom')
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'cairo' 'pango' 'glib2' 'zlib')
+makedepends=('cargo' 'git')
+optdepends=('wl-clipboard: copy to and paste from the clipboard'
+            'gdk-pixbuf2: open formats other than PNG and PPM'
+            'libnotify: desktop notifications'
+            'zenity: choose where to save'
+            'kdialog: choose where to save, instead of zenity')
+# The last commit of the checkout this file is in.
+source=("$pkgname::git+file://$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+        'sima.desktop' 'sima.svg')
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+options=('!debug')
+
+pkgver() {
+  cd "$pkgname"
+  printf '%s.r%s.g%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$pkgname"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 target/release/sima -t "$pkgdir/usr/bin"
+  install -Dm644 "$srcdir/sima.desktop" -t "$pkgdir/usr/share/applications"
+  install -Dm644 "$srcdir/sima.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+}
