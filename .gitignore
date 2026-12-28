@@ -2,4 +2,4 @@
 /packaging/*
 !/packaging/PKGBUILD
 !/packaging/sima.desktop
-!/packaging/sima.svg
+!/packaging/sima.png
