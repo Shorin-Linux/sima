@@ -1415,6 +1415,10 @@ fn main() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("sima: {e}");
+            // Started from a menu or a shortcut, nobody sees the line above.
+            if cfg.filename.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                io::notify(cfg.disable_notifications, "sima", e.split('（').next().unwrap_or(&e));
+            }
             std::process::exit(1);
         }
     };
