@@ -3,6 +3,7 @@ name = "sima"
 version = "0.1.0"
 edition = "2024"
 description = "Ultra-lightweight, Wayland-native screenshot & image annotator"
+license = "MIT"
 
 [dependencies]
 libc = "0.2"

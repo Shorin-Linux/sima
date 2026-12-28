@@ -5,8 +5,7 @@ pkgrel=1
 pkgdesc='Ultra-lightweight, Wayland-native screenshot and image annotator'
 arch=('x86_64')
 url='https://github.com/Shorin-Linux/sima'
-# The project has no license file yet.
-license=('custom')
+license=('MIT')
 depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'cairo' 'pango' 'glib2' 'zlib')
 makedepends=('cargo' 'git')
 optdepends=('wl-clipboard: copy to and paste from the clipboard'
@@ -45,6 +44,7 @@ check() {
 package() {
   cd "$pkgname"
   install -Dm755 target/release/sima -t "$pkgdir/usr/bin"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
   install -Dm644 "$srcdir/sima.desktop" -t "$pkgdir/usr/share/applications"
   install -Dm644 "$srcdir/sima.png" -t "$pkgdir/usr/share/icons/hicolor/512x512/apps"
 }
