@@ -4,6 +4,7 @@ use std::ptr::{null, null_mut};
 
 use crate::theme::Rgba;
 use crate::lang::tr;
+use crate::png;
 
 // ---------- Cairo & Pango FFI ----------
 
@@ -350,7 +351,11 @@ impl Surface {
     }
 
     pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
-        crate::png::encode(self)
+        png::encode(self.pixels(), png::Effort::Normal)
+    }
+
+    pub fn pixels(&self) -> png::Pixels<'_> {
+        png::Pixels { data: self.data(), width: self.width() as usize, height: self.height() as usize, stride: self.stride() }
     }
 
     pub fn width(&self) -> u32 {

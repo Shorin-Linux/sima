@@ -3,11 +3,26 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 
-use crate::ffi::Surface;
 use crate::lang::tr;
 
-/// Within about a tenth of Cairo's file size at a quarter of its time.
-const LEVEL: c_int = 4;
+/// How to weigh time against size.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Effort {
+    /// Within about a tenth of Cairo's file size at a quarter of its time.
+    Normal,
+    /// Somebody waits for the window to close.
+    Hasty,
+}
+
+/// What there is to encode, as Cairo keeps it.
+#[derive(Clone, Copy)]
+pub struct Pixels<'a> {
+    pub data: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+}
+
 const Z_FINISH: c_int = 4;
 const Z_STREAM_END: c_int = 1;
 
@@ -46,12 +61,12 @@ struct Idat<'a> {
 }
 
 impl<'a> Idat<'a> {
-    fn new(out: &'a mut Vec<u8>) -> Result<Self, String> {
+    fn new(out: &'a mut Vec<u8>, level: c_int) -> Result<Self, String> {
         // SAFETY: all-zero is zlib's documented "use defaults" state. The stream is boxed
         // because zlib keeps a pointer back to it.
         let mut z: Box<ZStream> = Box::new(unsafe { std::mem::zeroed() });
         let size = std::mem::size_of::<ZStream>() as c_int;
-        if unsafe { deflateInit_(&mut *z, LEVEL, zlibVersion(), size) } != 0 {
+        if unsafe { deflateInit_(&mut *z, level, zlibVersion(), size) } != 0 {
             return Err(tr("Cannot start the PNG encoder", "PNG 编码器初始化失败").into());
         }
         Ok(Self { z, buf: vec![0; 128 * 1024], out })
@@ -124,10 +139,8 @@ fn cost(row: &[u8]) -> u32 {
     row.iter().map(|&b| (b as i8).unsigned_abs() as u32).sum()
 }
 
-pub fn encode(surf: &Surface) -> Result<Vec<u8>, String> {
-    let (w, h) = (surf.width() as usize, surf.height() as usize);
-    let stride = surf.stride();
-    let data = surf.data();
+pub fn encode(pixels: Pixels, effort: Effort) -> Result<Vec<u8>, String> {
+    let Pixels { data, width: w, height: h, stride } = pixels;
     let rows = || data.chunks_exact(stride).take(h).map(|r| &r[..w * 4]);
     let alpha = rows().any(|r| r.chunks_exact(4).any(|p| p[3] != 255));
     let bpp = if alpha { 4 } else { 3 };
@@ -147,17 +160,22 @@ pub fn encode(surf: &Surface) -> Result<Vec<u8>, String> {
     let mut sub = vec![1u8; w * bpp + 1];
     let mut up = vec![2u8; w * bpp + 1];
     let mut paeth = vec![4u8; w * bpp + 1];
-    let mut idat = Idat::new(&mut out)?;
+    let mut idat = Idat::new(&mut out, if effort == Effort::Hasty { 1 } else { 4 })?;
     for row in rows() {
         load_row(row, &mut cur, alpha);
-        none[1..].copy_from_slice(&cur);
         sub[1..=bpp].copy_from_slice(&cur[..bpp]);
         for (d, (&a, &b)) in sub[bpp + 1..].iter_mut().zip(cur[bpp..].iter().zip(&cur)) {
             *d = a.wrapping_sub(b);
         }
+        if effort == Effort::Hasty {
+            // The fastest, and about as small as the others at this level.
+            idat.write(&sub, 0)?;
+            continue;
+        }
         for (d, (&a, &b)) in up[1..].iter_mut().zip(cur.iter().zip(&prev)) {
             *d = a.wrapping_sub(b);
         }
+        none[1..].copy_from_slice(&cur);
         paeth[1..=bpp].copy_from_slice(&up[1..=bpp]);
         let near = cur[bpp..].iter().zip(&cur).zip(prev[bpp..].iter().zip(&prev));
         for (d, ((&x, &a), (&b, &c))) in paeth[bpp + 1..].iter_mut().zip(near) {
@@ -176,6 +194,7 @@ pub fn encode(surf: &Surface) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffi::Surface;
 
     #[test]
     fn decodes_to_the_same_pixels_across_many_chunks() {
@@ -192,15 +211,17 @@ mod tests {
                 p.copy_from_slice(&[c(z), c(z >> 8), c(z >> 16), a]);
             }
             src.mark_dirty();
-            let png = encode(&src).unwrap();
-            assert!(png.windows(4).filter(|w| w == b"IDAT").count() > 1);
-            assert!(Surface::from_png_bytes(&png).unwrap().data() == src.data());
+            for effort in [Effort::Normal, Effort::Hasty] {
+                let png = encode(src.pixels(), effort).unwrap();
+                assert!(png.windows(4).filter(|w| w == b"IDAT").count() > 1);
+                assert!(Surface::from_png_bytes(&png).unwrap().data() == src.data());
+            }
         }
     }
 
     #[test]
     fn flat_images_stay_small() {
         let src = Surface::new(2000, 1500).unwrap();
-        assert!(encode(&src).unwrap().len() < 80_000);
+        assert!(encode(src.pixels(), Effort::Normal).unwrap().len() < 80_000);
     }
 }

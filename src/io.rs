@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use crate::ffi::{Failure, Reason, Refuse, Surface, can_write, available_memory, check_size, decode_with_gdk_pixbuf, encode_with_gdk_pixbuf};
@@ -115,6 +115,8 @@ pub struct Picture {
     pub surface: Surface,
     pub name: String,
     pub file: Option<PathBuf>,
+    /// It came through a pipe, so it may be nowhere else.
+    pub piped: bool,
 }
 
 /// Where to read a picture from.
@@ -178,8 +180,7 @@ impl Load {
 impl Drop for Load {
     fn drop(&mut self) {
         if let Some(helper) = &mut self.helper {
-            let _ = helper.kill();
-            let _ = helper.wait();
+            end(helper);
         }
     }
 }
@@ -189,14 +190,14 @@ impl Source {
         match self {
             Source::Stdin => {
                 let surface = decode_reader(std::io::stdin().lock(), refuse)?;
-                Ok(Picture { surface, name: "stdin".into(), file: None })
+                Ok(Picture { surface, name: "stdin".into(), file: None, piped: true })
             }
             Source::File(path) => read_file(path, refuse),
             Source::Clipboard => unreachable!("Load::start turns it into Data"),
             Source::Data { from, list: false, dropped } => {
                 let surface = decode_reader(Patient(from), refuse).map_err(|f| no_picture(f, dropped))?;
                 let name = if dropped { tr("Dropped picture", "拖入的图片") } else { tr("Clipboard", "剪贴板") };
-                Ok(Picture { surface, name: name.into(), file: None })
+                Ok(Picture { surface, name: name.into(), file: None, piped: false })
             }
             Source::Data { from, dropped, .. } => {
                 let mut list = Vec::new();
@@ -238,7 +239,7 @@ fn read_file(path: PathBuf, refuse: Refuse) -> Result<Picture, Failure> {
     };
     let surface = open().map_err(named)?;
     let file = Some(std::path::absolute(&path).unwrap_or(path));
-    Ok(Picture { surface, name, file })
+    Ok(Picture { surface, name, file, piped: false })
 }
 
 /// Fits a file name into a message.
@@ -646,31 +647,86 @@ fn overwrite(bytes: &[u8], mut file: File, path: &Path) -> std::io::Result<()> {
 
 /// Copy PNG bytes to clipboard using custom command or `wl-copy --type image/png`.
 pub fn copy_png(png: &[u8], copy_cmd: Option<&str>) -> Result<(), String> {
-    let mut child = if let Some(cmd) = copy_cmd {
-        Command::new("sh")
-            .args(["-c", cmd])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| tr!("Cannot start the copy command: {e}", "启动复制命令失败: {e}"))?
-    } else {
-        Command::new("wl-copy")
-            .args(["--type", "image/png"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| tr!("Cannot run wl-copy: {e}", "无法调用 wl-copy: {e}"))?
-    };
+    let mut child = copier(copy_cmd)?;
     // Close stdin before waiting and reap even if the command closed its pipe early.
     let written = child.stdin.take().unwrap().write_all(png);
     let status = child.wait().map_err(|e| tr!("Cannot wait for the copy command: {e}", "等待复制命令失败: {e}"))?;
+    copied(written, status)
+}
+
+/// Starts what takes a PNG from its standard input to the clipboard.
+fn copier(copy_cmd: Option<&str>) -> Result<Child, String> {
+    let start = |cmd: &mut Command| cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    match copy_cmd {
+        Some(cmd) => start(Command::new("sh").args(["-c", cmd]))
+            .map_err(|e| tr!("Cannot start the copy command: {e}", "启动复制命令失败: {e}")),
+        None => start(Command::new("wl-copy").args(["--type", "image/png"]))
+            .map_err(|e| tr!("Cannot run wl-copy: {e}", "无法调用 wl-copy: {e}")),
+    }
+}
+
+fn copied(written: std::io::Result<()>, status: ExitStatus) -> Result<(), String> {
     written.map_err(|e| tr!("Cannot write to the clipboard: {e}", "写入剪贴板失败: {e}"))?;
     if !status.success() {
         return Err(tr!("The copy command failed: {status}", "复制命令退出码异常: {status}"));
     }
     Ok(())
+}
+
+/// A PNG on its way to the clipboard, while the window goes on answering. Dropping it ends the command.
+pub struct Copying {
+    child: Child,
+    writing: Job<std::io::Result<()>>,
+    written: Option<std::io::Result<()>>,
+}
+
+impl Copying {
+    pub fn start(png: Vec<u8>, copy_cmd: Option<&str>) -> Result<Self, String> {
+        let mut child = copier(copy_cmd)?;
+        let mut to = child.stdin.take().unwrap();
+        let writing = Job::start(move |done| {
+            let written = to.write_all(&png);
+            drop(to);
+            done(written);
+        });
+        match writing {
+            Ok(writing) => Ok(Self { child, writing, written: None }),
+            Err(e) => {
+                end(&mut child);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// What to wait for. `None` when only the end of the command is missing, which has to be looked for.
+    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+        self.written.is_none().then(|| self.writing.fd())
+    }
+
+    pub fn poll(&mut self) -> Option<Result<(), String>> {
+        if self.written.is_none() {
+            self.written = Some(self.writing.poll()?);
+        }
+        match self.child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(copied(self.written.take()?, status)),
+            Err(e) => Some(Err(tr!("Cannot wait for the copy command: {e}", "等待复制命令失败: {e}"))),
+        }
+    }
+}
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        end(&mut self.child);
+    }
+}
+
+/// Ends a child that is still running.
+fn end(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 pub fn notify(disabled: bool, summary: &str, body: &str) {
@@ -919,5 +975,26 @@ mod tests {
         let is = |code| refused(&std::io::Error::from_raw_os_error(code));
         assert!([libc::EACCES, libc::EPERM, libc::EROFS, libc::EXDEV].into_iter().all(is));
         assert!(![libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EMFILE, libc::EINVAL].into_iter().any(is));
+    }
+
+    #[test]
+    fn copying_waits_for_the_command_and_can_be_ended() {
+        let run = |cmd: &str| {
+            let mut copying = Copying::start(vec![7; 300_000], Some(cmd)).unwrap();
+            loop {
+                if let Some(result) = copying.poll() {
+                    return result;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(run("[ $(wc -c) = 300000 ]"), Ok(()));
+        assert!(run("cat > /dev/null; exit 3").is_err());
+        assert!(run("exec <&-").is_err());
+        let mut hanging = Copying::start(vec![7; 300_000], Some("exec sleep 30")).unwrap();
+        assert!(hanging.poll().is_none());
+        let pid = hanging.child.id();
+        drop(hanging);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 }

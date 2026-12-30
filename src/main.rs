@@ -12,9 +12,11 @@ mod theme;
 mod ui;
 mod wayland;
 
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use canvas::{Annotation, Canvas, PRESET_COLORS, Preview, Pt, Tool, draw_annotation, painted_bounds, snap_angle, snap_square, text_backing};
@@ -45,6 +47,12 @@ const XK_SPACE: u32 = 0x0020;
 
 /// How long to wait for the picture before showing the window without it.
 const PATIENCE: Duration = Duration::from_millis(700);
+
+/// When to say that closing takes a while, how long the command to copy with may take, and how
+/// long everything may still take once the program is told to end.
+const CLOSING_NOTICE: Duration = Duration::from_millis(300);
+const COPY_LIMIT: Duration = Duration::from_secs(10);
+const ENDING_LIMIT: Duration = Duration::from_secs(1);
 
 struct View {
     zoom: f64,
@@ -125,6 +133,8 @@ struct App {
     message: String,
     /// The file the picture was read from.
     source: Option<PathBuf>,
+    /// The picture came through a pipe.
+    piped: bool,
     load: Option<Load>,
     /// When to say that opening takes a while.
     slow_at: Option<Instant>,
@@ -206,6 +216,7 @@ impl App {
             start: false,
             message: String::new(),
             source: None,
+            piped: false,
             load: None,
             slow_at: None,
             terminal: false,
@@ -380,6 +391,7 @@ impl App {
         self.title_base = picture.name;
         self.title_size = (0, 0);
         self.source = picture.file;
+        self.piped = picture.piped;
         self.saved_path = None;
         self.outputs.extend(self.output.take());
         self.start = false;
@@ -715,7 +727,106 @@ impl App {
 
     /// Whether work would be lost with the window, which leaves pictures only looked at alone.
     fn copies_on_exit(&self) -> bool {
-        !(self.start || self.has_copied) && (self.cfg.early_exit || self.altered())
+        !(self.start || self.has_copied) && (self.cfg.early_exit || self.piped || self.altered())
+    }
+
+    /// Encodes the picture on a thread.
+    ///
+    /// # Safety
+    /// From now on the picture must neither change nor go away before the program ends.
+    unsafe fn encode_apart(&mut self) -> std::io::Result<Job<Result<Vec<u8>, String>>> {
+        if let Some(png) = self.png.take() {
+            return Job::start(move |done| done(Ok(png)));
+        }
+        self.prepare_drag();
+        let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
+        // SAFETY: the caller sees to it that this outlives the thread.
+        let pixels: png::Pixels<'static> = unsafe { std::mem::transmute(surf.pixels()) };
+        Job::start(move |done| done(png::encode(pixels, png::Effort::Hasty)))
+    }
+
+    /// Copies the picture while the window stays, so nobody takes it for done too early.
+    /// There may be no window any more. The program has to end after this.
+    fn copy_and_close(&mut self, mut win: Option<WaylandWindow>) -> Result<(), String> {
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            unsafe {
+                if libc::signal(signal, on_signal as *const () as usize) == libc::SIG_IGN {
+                    libc::signal(signal, libc::SIG_IGN);
+                }
+            }
+        }
+        self.context_menu = None;
+        self.question = None;
+        let notice_at = Instant::now() + CLOSING_NOTICE;
+        let mut noticed = false;
+        let mut until: Option<Instant> = None;
+        let sooner = |old: Option<Instant>, limit| Some(old.map_or(Instant::now() + limit, |o| o.min(Instant::now() + limit)));
+        // SAFETY: only the window's size is handled below, and the program ends without freeing the picture.
+        let mut step = Closing::Encoding(unsafe { self.encode_apart() }.map_err(|e| e.to_string())?);
+        loop {
+            if let Closing::Encoding(job) = &step
+                && let Some(png) = job.poll()
+            {
+                step = Closing::Copying(io::Copying::start(png?, self.cfg.copy_command.as_deref())?);
+                until = sooner(until, COPY_LIMIT);
+            }
+            if let Closing::Copying(copying) = &mut step
+                && let Some(result) = copying.poll()
+            {
+                return result;
+            }
+            if ENDING.swap(false, Ordering::Relaxed) {
+                until = sooner(until, ENDING_LIMIT);
+            }
+            let now = Instant::now();
+            if until.is_some_and(|at| at <= now) {
+                return Err(tr("Copying took too long and was given up", "复制时间过长，已放弃").into());
+            }
+            if !noticed && notice_at <= now {
+                noticed = true;
+                self.toast = Some((tr("Copying…", "正在复制…").into(), now + Duration::from_secs(3600)));
+                self.dirty = true;
+            }
+
+            let fd = match &step {
+                Closing::Encoding(job) => Some(job.fd()),
+                Closing::Copying(copying) => copying.fd(),
+            };
+            // Another thread may get the signal, and nothing tells when the command ends.
+            let mut wait = if fd.is_some() { 100 } else { 10 };
+            if !noticed {
+                wait = wait.min(notice_at.saturating_duration_since(now).as_millis() as i32 + 1);
+            }
+            let Some(window) = &mut win else {
+                let mut fds = libc::pollfd { fd: fd.map_or(-1, |fd| fd.as_raw_fd()), events: libc::POLLIN, revents: 0 };
+                unsafe { libc::poll(&mut fds, 1, wait) };
+                continue;
+            };
+            let Ok(events) = window.poll_events(wait, [fd, None, None]) else {
+                win = None;
+                continue;
+            };
+            for ev in events {
+                match ev {
+                    WlEvent::Configure { .. } | WlEvent::ScaleChanged => self.handle_event(ev, window),
+                    // Before the notice it's only an impatient second press.
+                    _ if !noticed => {}
+                    WlEvent::Close
+                    | WlEvent::Key { sym: XK_ESCAPE, pressed: true, repeat: false, .. }
+                    | WlEvent::Key { sym: 0x0071 | 0x0051, pressed: true, repeat: false, ctrl: true, .. } => {
+                        return Err(tr("Closed before the picture was copied", "图片还没复制完就关闭了").into());
+                    }
+                    _ => {}
+                }
+            }
+            if self.dirty && window.can_present() {
+                if self.present(window).is_err() {
+                    win = None;
+                }
+            } else if !self.dirty {
+                window.commit_ack();
+            }
+        }
     }
 
     /// `chosen` in a dialog just now, or known from before.
@@ -1588,6 +1699,15 @@ impl App {
         }
     }
 
+    /// Draws what changed.
+    fn present(&mut self, win: &mut WaylandWindow) -> Result<(), String> {
+        let damage = if self.dirty { Region::FULL } else { self.region.unwrap_or(Region::FULL) };
+        win.present(damage, |cr, w, h| self.render(cr, w, h))?;
+        self.dirty = false;
+        self.region = None;
+        Ok(())
+    }
+
     fn render(&mut self, cr: &Context, win_w: f64, win_h: f64) {
         // Backdrop
         cr.set_color(self.theme.bg);
@@ -1836,6 +1956,7 @@ fn main() {
             let mut app = App::new(cfg, p.surface, p.name);
             app.title_size = app.canvas.img_size();
             app.source = p.file;
+            app.piped = p.piped;
             app
         }
         None => {
@@ -1850,6 +1971,7 @@ fn main() {
         }
     };
 
+    let mut connected = true;
     // connect() queued the initial Configure. Render it once via the normal loop.
     while !app.should_exit {
         // Compute poll timeout (for toast auto-hide, async file dialog, or theme live reload)
@@ -1883,6 +2005,7 @@ fn main() {
             Ok(ev) => ev,
             Err(e) => {
                 eprintln!("sima: {e}");
+                connected = false;
                 break;
             }
         };
@@ -1933,13 +2056,11 @@ fn main() {
                 win.set_title(&format!("sima — {} ({cw}×{ch})", app.title_base));
                 app.title_size = (cw, ch);
             }
-            let damage = if app.dirty { Region::FULL } else { app.region.unwrap_or(Region::FULL) };
-            if let Err(e) = win.present(damage, |cr, w, h| app.render(cr, w, h)) {
+            if let Err(e) = app.present(&mut win) {
                 eprintln!("sima: {}", tr!("Cannot draw: {e}", "渲染失败: {e}"));
+                connected = false;
                 break;
             }
-            app.dirty = false;
-            app.region = None;
         } else if !app.dirty {
             win.commit_ack();
         }
@@ -1949,17 +2070,29 @@ fn main() {
     app.load = None;
     app.commit_text_edit(&mut win);
     app.persist_state();
-    // Encoding a large picture takes a while. The window needn't stay for it.
-    drop(win);
     if app.copies_on_exit()
-        && let Err(e) = app.copy_png()
+        && let Err(e) = app.copy_and_close(connected.then_some(win))
     {
         eprintln!("sima: {e}");
     }
-    if let Some(text) = app.fatal {
+    if let Some(text) = &app.fatal {
         eprintln!("sima: {text}");
-        std::process::exit(1);
     }
+    // Not `return`: a thread may still be reading the picture.
+    std::process::exit(app.fatal.is_some() as i32);
+}
+
+/// Somebody wants the program to end.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    ENDING.store(true, Ordering::Relaxed);
+}
+
+/// The last thing to do with a picture.
+enum Closing {
+    Encoding(Job<Result<Vec<u8>, String>>),
+    Copying(io::Copying),
 }
 
 #[cfg(test)]
@@ -2110,6 +2243,9 @@ mod tests {
         assert!(!app.copies_on_exit());
         app.do_undo(800., 600.);
         assert!(!app.copies_on_exit());
+        app.piped = true;
+        assert!(app.copies_on_exit());
+        app.piped = false;
         app.canvas.crop.w = 20;
         assert!(app.copies_on_exit());
         app.do_redo(800., 600.);
