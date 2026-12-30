@@ -355,12 +355,15 @@ impl App {
         }
     }
 
+    /// Whether the picture isn't as it was opened.
+    fn altered(&self) -> bool {
+        let base = &self.canvas.base;
+        !self.canvas.annotations.is_empty() || self.canvas.crop != canvas::CropRect::full(base.width(), base.height())
+    }
+
     /// Whether another picture would destroy work that is nowhere else.
     fn unsaved(&self) -> bool {
-        let base = &self.canvas.base;
-        let untouched = self.canvas.annotations.is_empty()
-            && self.canvas.crop == canvas::CropRect::full(base.width(), base.height());
-        !(self.start || self.has_copied || self.has_saved || untouched)
+        self.altered() && !(self.start || self.has_copied || self.has_saved)
     }
 
     /// Shows another picture, with the tool and its settings as they are.
@@ -681,11 +684,9 @@ impl App {
         }
     }
 
-    fn copy_on_exit_if_needed(&mut self, win: &mut WaylandWindow) {
-        self.commit_text_edit(win);
-        if !self.has_copied {
-            self.has_copied = self.copy_png().is_ok();
-        }
+    /// Whether work would be lost with the window, which leaves pictures only looked at alone.
+    fn copies_on_exit(&self) -> bool {
+        !(self.start || self.has_copied) && (self.cfg.early_exit || self.altered())
     }
 
     /// `chosen` in a dialog just now, or known from before.
@@ -1863,7 +1864,9 @@ fn main() {
         if app.last_theme_check.elapsed() >= Duration::from_millis(1500) {
             app.last_theme_check = Instant::now();
             if app.theme.reload_if_changed() {
+                let done = (app.has_copied, app.has_saved);
                 app.invalidate_cache();
+                (app.has_copied, app.has_saved) = done;
             }
         }
 
@@ -1899,10 +1902,15 @@ fn main() {
 
     app.chooser = None;
     app.load = None;
-    if !app.start {
-        app.copy_on_exit_if_needed(&mut win);
-    }
+    app.commit_text_edit(&mut win);
     app.persist_state();
+    // Encoding a large picture takes a while. The window needn't stay for it.
+    drop(win);
+    if app.copies_on_exit()
+        && let Err(e) = app.copy_png()
+    {
+        eprintln!("sima: {e}");
+    }
     if let Some(text) = app.fatal {
         eprintln!("sima: {text}");
         std::process::exit(1);
@@ -2043,5 +2051,26 @@ mod tests {
         assert!(app.canvas.redo());
         let Annotation::Brush { points, .. } = &*app.canvas.annotations[0] else { panic!() };
         assert_eq!(points, &[Pt::new(25., 30.)]);
+    }
+
+    #[test]
+    fn closing_copies_only_what_was_changed() {
+        let mut app = App::new(Config::default(), Surface::new(64, 64).unwrap(), String::new());
+        assert!(!app.copies_on_exit());
+        app.canvas.active = Some(Annotation::Line { start: Pt::new(3., 4.), end: Pt::new(52., 60.), color: PRESET_COLORS[0], width: 4. });
+        app.left_down = true;
+        app.on_left_release(800., 600.);
+        assert!(app.copies_on_exit());
+        app.has_copied = true;
+        assert!(!app.copies_on_exit());
+        app.do_undo(800., 600.);
+        assert!(!app.copies_on_exit());
+        app.canvas.crop.w = 20;
+        assert!(app.copies_on_exit());
+        app.do_redo(800., 600.);
+        app.canvas.annotations.clear();
+        app.canvas.crop.w = 64;
+        app.cfg.early_exit = true;
+        assert!(app.copies_on_exit());
     }
 }
