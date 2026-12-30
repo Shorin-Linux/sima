@@ -1,6 +1,7 @@
 use std::rc::{Rc, Weak};
 
 use crate::ffi::{Context, Surface, measure_text_standalone};
+use crate::lang::tr;
 use crate::theme::Rgba;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,17 +36,17 @@ impl Tool {
 
     pub fn label(self) -> &'static str {
         match self {
-            Tool::Select => "选择 (1)",
-            Tool::Crop => "裁剪 (2)",
-            Tool::Brush => "画笔 (3)",
-            Tool::Highlighter => "荧光笔 (4)",
-            Tool::Arrow => "箭头 (5)",
-            Tool::Rect => "矩形 (6)",
-            Tool::Ellipse => "椭圆 (7)",
-            Tool::Line => "直线 (8)",
-            Tool::Mosaic => "马赛克 (9)",
-            Tool::Marker => "序号 (N)",
-            Tool::Text => "文字 (T)",
+            Tool::Select => tr("Select (1)", "选择 (1)"),
+            Tool::Crop => tr("Crop (2)", "裁剪 (2)"),
+            Tool::Brush => tr("Brush (3)", "画笔 (3)"),
+            Tool::Highlighter => tr("Highlighter (4)", "荧光笔 (4)"),
+            Tool::Arrow => tr("Arrow (5)", "箭头 (5)"),
+            Tool::Rect => tr("Rectangle (6)", "矩形 (6)"),
+            Tool::Ellipse => tr("Ellipse (7)", "椭圆 (7)"),
+            Tool::Line => tr("Line (8)", "直线 (8)"),
+            Tool::Mosaic => tr("Mosaic (9)", "马赛克 (9)"),
+            Tool::Marker => tr("Number (N)", "序号 (N)"),
+            Tool::Text => tr("Text (T)", "文字 (T)"),
         }
     }
 }

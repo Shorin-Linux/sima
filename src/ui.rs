@@ -1,4 +1,5 @@
 use crate::canvas::{Canvas, PRESET_COLORS, Tool};
+use crate::lang::tr;
 use crate::ffi::Context;
 use crate::theme::{Rgba, Theme};
 
@@ -7,7 +8,16 @@ pub const MAX_STROKE: f64 = 96.0;
 pub const MIN_FONT: f64 = 12.0;
 pub const MAX_FONT: f64 = 160.0;
 
-const COLOR_NAMES: [&str; PRESET_COLORS.len()] = ["红色", "橙色", "黄色", "绿色", "蓝色", "白色", "黑色"];
+/// What the preset colours are called, in English and Chinese.
+const COLOR_NAMES: [(&str, &str); PRESET_COLORS.len()] = [
+    ("Red", "红色"),
+    ("Orange", "橙色"),
+    ("Yellow", "黄色"),
+    ("Green", "绿色"),
+    ("Blue", "蓝色"),
+    ("White", "白色"),
+    ("Black", "黑色"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
@@ -184,8 +194,8 @@ impl ToolbarLayout {
         can_undo: bool,
         can_redo: bool,
     ) {
-        for i in 0..PRESET_COLORS.len() {
-            items.push(HitBox { x: cx, y, w: sw_w, h: btn, action: UiAction::Color(i), tip: COLOR_NAMES[i], enabled: true });
+        for (i, (en, zh)) in COLOR_NAMES.into_iter().enumerate() {
+            items.push(HitBox { x: cx, y, w: sw_w, h: btn, action: UiAction::Color(i), tip: tr(en, zh), enabled: true });
             cx += sw_w + 2.0;
         }
         cx -= 2.0;
@@ -200,32 +210,32 @@ impl ToolbarLayout {
             w: slider_w,
             h: btn,
             action: UiAction::SizeSlider,
-            tip: "粗细 / 字号 ([ ])",
+            tip: tr("Stroke width / font size ([ ])", "粗细 / 字号 ([ ])"),
             enabled: true,
         });
         cx += slider_w + gap;
 
-        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::ToggleFill, tip: "填充 / 文字底框 (F)", enabled: true });
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::ToggleFill, tip: tr("Fill / text background (F)", "填充 / 文字底框 (F)"), enabled: true });
         cx += btn;
 
         cx += div_gap;
         v_dividers.push((cx, y + 6.0, y + btn - 6.0));
         cx += 1.0 + div_gap;
 
-        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Undo, tip: "撤销 (Ctrl+Z)", enabled: can_undo });
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Undo, tip: tr("Undo (Ctrl+Z)", "撤销 (Ctrl+Z)"), enabled: can_undo });
         cx += btn + gap;
-        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Redo, tip: "恢复 (Ctrl+Y)", enabled: can_redo });
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Redo, tip: tr("Redo (Ctrl+Y)", "恢复 (Ctrl+Y)"), enabled: can_redo });
         cx += btn + gap;
-        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::ResetView, tip: "重置视图 (0)", enabled: true });
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::ResetView, tip: tr("Reset view (0)", "重置视图 (0)"), enabled: true });
         cx += btn;
 
         cx += div_gap;
         v_dividers.push((cx, y + 6.0, y + btn - 6.0));
         cx += 1.0 + div_gap;
 
-        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Copy, tip: "复制 (Ctrl+C)", enabled: true });
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Copy, tip: tr("Copy (Ctrl+C)", "复制 (Ctrl+C)"), enabled: true });
         cx += btn + gap;
-        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Save, tip: "保存 (Ctrl+S)", enabled: true });
+        items.push(HitBox { x: cx, y, w: btn, h: btn, action: UiAction::Save, tip: tr("Save (Ctrl+S)", "保存 (Ctrl+S)"), enabled: true });
     }
 
     pub fn hit(&self, px: f64, py: f64) -> Option<&HitBox> {
@@ -655,9 +665,9 @@ impl ContextMenu {
         let mut cy = pad_y;
 
         for (label, shortcut, action, enabled) in [
-            ("复制图片", "Ctrl+C", MenuAction::Copy, true),
-            ("保存…", "Ctrl+S", MenuAction::Save, true),
-            ("另存为…", "Ctrl+Shift+S", MenuAction::SaveAs, true),
+            (tr("Copy picture", "复制图片"), "Ctrl+C", MenuAction::Copy, true),
+            (tr("Save…", "保存…"), "Ctrl+S", MenuAction::Save, true),
+            (tr("Save as…", "另存为…"), "Ctrl+Shift+S", MenuAction::SaveAs, true),
         ] {
             items.push(MenuItem { y: cy, h: item_h, label, shortcut, action, enabled });
             cy += item_h;
@@ -667,8 +677,8 @@ impl ContextMenu {
         cy += div_h;
 
         for (label, shortcut, action, enabled) in [
-            ("撤销", "Ctrl+Z", MenuAction::Undo, can_undo),
-            ("恢复", "Ctrl+Y", MenuAction::Redo, can_redo),
+            (tr("Undo", "撤销"), "Ctrl+Z", MenuAction::Undo, can_undo),
+            (tr("Redo", "恢复"), "Ctrl+Y", MenuAction::Redo, can_redo),
         ] {
             items.push(MenuItem { y: cy, h: item_h, label, shortcut, action, enabled });
             cy += item_h;
@@ -678,8 +688,8 @@ impl ContextMenu {
         cy += div_h;
 
         for (label, shortcut, action, enabled) in [
-            (if show_toolbar { "隐藏工具栏" } else { "显示工具栏" }, "Tab", MenuAction::ToggleToolbar, true),
-            ("重置视图", "0", MenuAction::ResetView, true),
+            (if show_toolbar { tr("Hide toolbar", "隐藏工具栏") } else { tr("Show toolbar", "显示工具栏") }, "Tab", MenuAction::ToggleToolbar, true),
+            (tr("Reset view", "重置视图"), "0", MenuAction::ResetView, true),
         ] {
             items.push(MenuItem { y: cy, h: item_h, label, shortcut, action, enabled });
             cy += item_h;

@@ -5,6 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::task::Poll;
 
 use crate::ffi::{Surface, decode_with_gdk_pixbuf};
+use crate::lang::tr;
 use crate::theme::Rgba;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -111,7 +112,7 @@ pub fn load_image(filename: Option<&str>) -> Result<(Surface, String), String> {
             Ok((surf, "stdin".into()))
         }
         Some(path) => {
-            let file = std::fs::File::open(path).map_err(|e| format!("无法打开 '{path}': {e}"))?;
+            let file = std::fs::File::open(path).map_err(|e| tr!("Cannot open '{path}': {e}", "无法打开 '{path}': {e}"))?;
             let surf = decode_reader(file)?;
             let name = Path::new(path)
                 .file_name()
@@ -123,24 +124,24 @@ pub fn load_image(filename: Option<&str>) -> Result<(Surface, String), String> {
             let out = Command::new("wl-paste")
                 .args(["--type", "image/png"])
                 .output()
-                .map_err(|e| format!("无法调用 wl-paste 读取剪贴板: {e}"))?;
+                .map_err(|e| tr!("Cannot run wl-paste to read the clipboard: {e}", "无法调用 wl-paste 读取剪贴板: {e}"))?;
             if !out.status.success() || out.stdout.is_empty() {
-                return Err("剪贴板中没有图片（可传入文件路径或通过管道输入，如 grim -t ppm - | sima -f -）".into());
+                return Err(tr("No picture in the clipboard (pass a file or pipe one in, as in grim -t ppm - | sima -f -)", "剪贴板中没有图片（可传入文件路径或通过管道输入，如 grim -t ppm - | sima -f -）").into());
             }
             let surf = Surface::from_png_bytes(&out.stdout)?;
-            Ok((surf, "剪贴板".into()))
+            Ok((surf, tr("Clipboard", "剪贴板").into()))
         }
     }
 }
 
 fn decode_reader(mut input: impl Read) -> Result<Surface, String> {
     let mut magic = [0; 2];
-    input.read_exact(&mut magic).map_err(|e| format!("图片数据为空或不完整: {e}"))?;
+    input.read_exact(&mut magic).map_err(|e| tr!("The picture is empty or incomplete: {e}", "图片数据为空或不完整: {e}"))?;
     if &magic == b"P6" {
         return decode_ppm_p6(BufReader::with_capacity(128 * 1024, input));
     }
     let mut bytes = magic.to_vec();
-    input.read_to_end(&mut bytes).map_err(|e| format!("读取图片失败: {e}"))?;
+    input.read_to_end(&mut bytes).map_err(|e| tr!("Cannot read the picture: {e}", "读取图片失败: {e}"))?;
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Surface::from_png_bytes(&bytes);
     }
@@ -153,7 +154,7 @@ fn ppm_number(input: &mut impl Read) -> Result<u32, String> {
     let mut comment = false;
     loop {
         let mut byte = [0];
-        input.read_exact(&mut byte).map_err(|_| "PPM 文件头截断")?;
+        input.read_exact(&mut byte).map_err(|_| tr("The PPM header is cut off", "PPM 文件头截断"))?;
         let b = byte[0];
         if comment {
             comment = b != b'\n';
@@ -166,9 +167,9 @@ fn ppm_number(input: &mut impl Read) -> Result<u32, String> {
         } else if b.is_ascii_digit() {
             value = Some(value.unwrap_or(0).checked_mul(10)
                 .and_then(|v| v.checked_add((b - b'0') as u32))
-                .ok_or("PPM 数值溢出")?);
+                .ok_or(tr("A number in the PPM header is too large", "PPM 数值溢出"))?);
         } else {
-            return Err("无效的 PPM 文件头".into());
+            return Err(tr("Invalid PPM header", "无效的 PPM 文件头").into());
         }
     }
 }
@@ -179,7 +180,7 @@ fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, String> {
     let h = ppm_number(&mut input)?;
     let maxv = ppm_number(&mut input)?;
     if maxv != 255 || w == 0 || h == 0 {
-        return Err("仅支持 8-bit P6 PPM".into());
+        return Err(tr("Only 8-bit P6 PPM is supported", "仅支持 8-bit P6 PPM").into());
     }
     let mut surf = Surface::new(w, h)?;
     let w = w as usize;
@@ -187,7 +188,7 @@ fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, String> {
     let dst = surf.data_mut();
     let mut srow = vec![0; w * 3];
     for y in 0..h as usize {
-        input.read_exact(&mut srow).map_err(|_| "PPM 像素数据截断")?;
+        input.read_exact(&mut srow).map_err(|_| tr("The PPM pixels are cut off", "PPM 像素数据截断"))?;
         let drow = &mut dst[y * stride..y * stride + w * 4];
         for (dst, &[r, g, b]) in drow.as_chunks_mut::<4>().0.iter_mut().zip(srow.as_chunks::<3>().0) {
             *dst = [b, g, r, 255];
@@ -202,9 +203,9 @@ pub fn save_png(png: &[u8], path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| tr!("Cannot create the folder: {e}", "创建目录失败: {e}"))?;
     }
-    std::fs::write(path, png).map_err(|e| format!("保存失败: {e}"))
+    std::fs::write(path, png).map_err(|e| tr!("Cannot save: {e}", "保存失败: {e}"))
 }
 
 /// Copy PNG bytes to clipboard using custom command or `wl-copy --type image/png`.
@@ -216,7 +217,7 @@ pub fn copy_png(png: &[u8], copy_cmd: Option<&str>) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("启动复制命令失败: {e}"))?
+            .map_err(|e| tr!("Cannot start the copy command: {e}", "启动复制命令失败: {e}"))?
     } else {
         Command::new("wl-copy")
             .args(["--type", "image/png"])
@@ -224,14 +225,14 @@ pub fn copy_png(png: &[u8], copy_cmd: Option<&str>) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("无法调用 wl-copy: {e}"))?
+            .map_err(|e| tr!("Cannot run wl-copy: {e}", "无法调用 wl-copy: {e}"))?
     };
     // Close stdin before waiting and reap even if the command closed its pipe early.
     let written = child.stdin.take().unwrap().write_all(png);
-    let status = child.wait().map_err(|e| format!("等待复制命令失败: {e}"))?;
-    written.map_err(|e| format!("写入剪贴板失败: {e}"))?;
+    let status = child.wait().map_err(|e| tr!("Cannot wait for the copy command: {e}", "等待复制命令失败: {e}"))?;
+    written.map_err(|e| tr!("Cannot write to the clipboard: {e}", "写入剪贴板失败: {e}"))?;
     if !status.success() {
-        return Err(format!("复制命令退出码异常: {status}"));
+        return Err(tr!("The copy command failed: {status}", "复制命令退出码异常: {status}"));
     }
     Ok(())
 }
@@ -273,10 +274,10 @@ impl SaveDialog {
         let child = spawn(Command::new("zenity").args([
             "--file-selection",
             "--save",
-            "--title=保存标注图片",
+            tr("--title=Save the annotated picture", "--title=保存标注图片"),
             &format!("--filename={name}"),
-            "--file-filter=PNG 图片 (*.png) | *.png",
-            "--file-filter=所有文件 | *",
+            tr("--file-filter=PNG pictures (*.png) | *.png", "--file-filter=PNG 图片 (*.png) | *.png"),
+            tr("--file-filter=All files | *", "--file-filter=所有文件 | *"),
         ]))
         .or_else(|_| spawn(Command::new("kdialog").args(["--getsavefilename", &name, "image/png"])))?;
         Self::from_child(child)

@@ -4,6 +4,7 @@
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 
 use crate::ffi::Surface;
+use crate::lang::tr;
 
 /// Within about a tenth of Cairo's file size at a quarter of its time.
 const LEVEL: c_int = 4;
@@ -51,7 +52,7 @@ impl<'a> Idat<'a> {
         let mut z: Box<ZStream> = Box::new(unsafe { std::mem::zeroed() });
         let size = std::mem::size_of::<ZStream>() as c_int;
         if unsafe { deflateInit_(&mut *z, LEVEL, zlibVersion(), size) } != 0 {
-            return Err("PNG 编码器初始化失败".into());
+            return Err(tr("Cannot start the PNG encoder", "PNG 编码器初始化失败").into());
         }
         Ok(Self { z, buf: vec![0; 128 * 1024], out })
     }
@@ -67,7 +68,7 @@ impl<'a> Idat<'a> {
             let status = unsafe { deflate(&mut *self.z, flush) };
             // Z_BUF_ERROR (-5) only means that nothing was left to do.
             if status < 0 && status != -5 {
-                return Err("PNG 编码失败".into());
+                return Err(tr("Cannot encode the PNG", "PNG 编码失败").into());
             }
             let full = self.z.avail_out == 0;
             let filled = self.buf.len() - self.z.avail_out as usize;

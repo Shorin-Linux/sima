@@ -2,6 +2,7 @@ use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_void};
 use std::ptr::{null, null_mut};
 
 use crate::theme::Rgba;
+use crate::lang::tr;
 
 // ---------- Cairo & Pango FFI ----------
 
@@ -108,7 +109,7 @@ impl Surface {
             if !raw.is_null() {
                 unsafe { cairo_surface_destroy(raw) };
             }
-            return Err("创建 Cairo 画布失败".into());
+            return Err(tr("Cannot create the Cairo canvas", "创建 Cairo 画布失败").into());
         }
         Ok(Self { raw })
     }
@@ -155,7 +156,7 @@ impl Surface {
             if !raw.is_null() {
                 unsafe { cairo_surface_destroy(raw) };
             }
-            return Err("PNG 解码失败".into());
+            return Err(tr("Cannot decode the PNG", "PNG 解码失败").into());
         }
         // Own the decoded surface before any fallible conversion.
         let decoded = Self { raw };
@@ -494,14 +495,14 @@ pub fn decode_with_gdk_pixbuf(bytes: &[u8]) -> Result<Surface, String> {
         let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
         let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), flags);
         if lib.is_null() {
-            return Err("无法加载 libgdk_pixbuf-2.0.so.0 解码该图片格式".into());
+            return Err(tr("Cannot load libgdk_pixbuf-2.0.so.0 for this picture format", "无法加载 libgdk_pixbuf-2.0.so.0 解码该图片格式").into());
         }
         let _library = Library(lib);
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
                 let p = libc::dlsym(lib, concat!($name, "\0").as_ptr().cast());
                 if p.is_null() {
-                    return Err(format!("缺少符号 {}", $name));
+                    return Err(tr!("Missing symbol {}", "缺少符号 {}", $name));
                 }
                 std::mem::transmute::<*mut c_void, $ty>(p)
             }};
@@ -521,7 +522,7 @@ pub fn decode_with_gdk_pixbuf(bytes: &[u8]) -> Result<Surface, String> {
 
         let loader = loader_new();
         if loader.is_null() {
-            return Err("创建图片解码器失败".into());
+            return Err(tr("Cannot create the picture decoder", "创建图片解码器失败").into());
         }
         let _loader = Loader(loader);
         // No GError details are consumed, so don't allocate one on error.
@@ -529,7 +530,7 @@ pub fn decode_with_gdk_pixbuf(bytes: &[u8]) -> Result<Surface, String> {
         let ok2 = loader_close(loader, null_mut());
         let pb = loader_get_pixbuf(loader);
         if ok1 == 0 || ok2 == 0 || pb.is_null() {
-            return Err("图片格式解码失败".into());
+            return Err(tr("Cannot decode this picture format", "图片格式解码失败").into());
         }
         let w = get_width(pb).max(1) as u32;
         let h = get_height(pb).max(1) as u32;

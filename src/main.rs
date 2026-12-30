@@ -1,3 +1,6 @@
+#[macro_use]
+mod lang;
+
 mod canvas;
 mod cli;
 mod ffi;
@@ -15,6 +18,7 @@ use std::time::{Duration, Instant};
 use canvas::{Annotation, Canvas, PRESET_COLORS, Preview, Pt, Tool, draw_annotation, painted_bounds, snap_angle, snap_square, text_backing};
 use cli::{Config, ParseResult, parse_args, resolve_output_path};
 use ffi::{Context, Surface};
+use lang::tr;
 use theme::{Rgba, Theme};
 use ui::{
     ContextMenu, MAX_FONT, MAX_STROKE, MIN_FONT, MIN_STROKE, MenuAction, ToolbarLayout, UiAction,
@@ -341,7 +345,7 @@ impl App {
             if let Some(te) = self.text_edit.as_mut() {
                 te.size = self.canvas.font_size;
             }
-            self.show_toast(format!("字号 {}px", self.canvas.font_size.round() as u32));
+            self.show_toast(tr!("Font size {} px", "字号 {}px", self.canvas.font_size.round() as u32));
         } else {
             let step = if self.canvas.stroke_width >= 32.0 {
                 delta * 4.0
@@ -351,7 +355,7 @@ impl App {
                 delta
             };
             self.canvas.stroke_width = (self.canvas.stroke_width + step).clamp(MIN_STROKE, MAX_STROKE);
-            self.show_toast(format!("画笔粗细 {}px", self.canvas.stroke_width.round() as u32));
+            self.show_toast(tr!("Stroke width {} px", "画笔粗细 {}px", self.canvas.stroke_width.round() as u32));
         }
         self.dirty = true;
     }
@@ -369,11 +373,11 @@ impl App {
                 if let Some(te) = self.text_edit.as_mut() {
                     te.size = val;
                 }
-                self.show_toast(format!("字号 {}px", val as u32));
+                self.show_toast(tr!("Font size {} px", "字号 {}px", val as u32));
             }
         } else if (self.canvas.stroke_width - val).abs() > 0.1 {
             self.canvas.stroke_width = val;
-            self.show_toast(format!("画笔粗细 {}px", val as u32));
+            self.show_toast(tr!("Stroke width {} px", "画笔粗细 {}px", val as u32));
         }
     }
 
@@ -497,8 +501,8 @@ impl App {
         match self.copy_png() {
             Ok(()) => {
                 self.has_copied = true;
-                io::notify(self.cfg.disable_notifications, "sima", "已复制标注图片到剪贴板");
-                self.show_toast("已复制到剪贴板");
+                io::notify(self.cfg.disable_notifications, "sima", tr("Copied the annotated picture to the clipboard", "已复制标注图片到剪贴板"));
+                self.show_toast(tr("Copied to the clipboard", "已复制到剪贴板"));
                 if self.cfg.early_exit {
                     self.should_exit = true;
                 }
@@ -531,12 +535,12 @@ impl App {
                 io::notify(
                     self.cfg.disable_notifications,
                     "sima",
-                    &format!("已保存到 {}", path.display()),
+                    &tr!("Saved to {}", "已保存到 {}", path.display()),
                 );
                 if self.cfg.early_exit {
                     self.should_exit = true;
                 } else {
-                    self.show_toast(format!("已保存: {display}"));
+                    self.show_toast(tr!("Saved: {display}", "已保存: {display}"));
                 }
             }
             Err(e) => self.show_toast(e),
@@ -580,7 +584,7 @@ impl App {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.save_to_path(&resolve_output_path(None), win);
             }
-            Err(e) => self.show_toast(format!("打开文件选择器失败: {e}")),
+            Err(e) => self.show_toast(tr!("Could not open the file chooser: {e}", "打开文件选择器失败: {e}")),
         }
     }
 
@@ -593,7 +597,7 @@ impl App {
         self.save_dialog = None;
         match result {
             Ok(Poll::Ready(Some(path))) => self.save_to_path(&path, win),
-            Err(e) => self.show_toast(format!("文件选择器读取失败: {e}")),
+            Err(e) => self.show_toast(tr!("Could not read from the file chooser: {e}", "文件选择器读取失败: {e}")),
             _ => {}
         }
     }
@@ -658,7 +662,7 @@ impl App {
                 if let Some(te) = self.text_edit.as_mut() {
                     te.with_bg = self.canvas.filled;
                 }
-                self.show_toast(if self.canvas.filled { "填充 / 底框：开" } else { "填充 / 底框：关" });
+                self.show_toast(if self.canvas.filled { tr("Fill / text background: on", "填充 / 底框：开") } else { tr("Fill / text background: off", "填充 / 底框：关") });
                 self.dirty = true;
             }
             UiAction::Undo => self.do_undo(ww, wh),
@@ -1106,7 +1110,7 @@ impl App {
             if self.canvas.commit_crop() {
                 self.invalidate_cache();
                 self.reset_view(ww, wh);
-                self.show_toast(format!("已裁剪为 {}×{}", self.canvas.crop.w, self.canvas.crop.h));
+                self.show_toast(tr!("Cropped to {}×{}", "已裁剪为 {}×{}", self.canvas.crop.w, self.canvas.crop.h));
             } else {
                 self.dirty = true;
             }
@@ -1238,7 +1242,7 @@ impl App {
             0x0074 => self.set_tool(Tool::Text, win),                 // t
             0x0066 => {                                               // f
                 self.canvas.filled = !self.canvas.filled;
-                self.show_toast(if self.canvas.filled { "填充 / 底框：开" } else { "填充 / 底框：关" });
+                self.show_toast(if self.canvas.filled { tr("Fill / text background: on", "填充 / 底框：开") } else { tr("Fill / text background: off", "填充 / 底框：关") });
                 self.dirty = true;
             }
             _ => {}
@@ -1417,7 +1421,7 @@ fn main() {
             eprintln!("sima: {e}");
             // Started from a menu or a shortcut, nobody sees the line above.
             if cfg.filename.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-                io::notify(cfg.disable_notifications, "sima", e.split('（').next().unwrap_or(&e));
+                io::notify(cfg.disable_notifications, "sima", e.split(['（', '(']).next().unwrap_or(&e));
             }
             std::process::exit(1);
         }
@@ -1520,7 +1524,7 @@ fn main() {
             }
             let damage = if app.dirty { Region::FULL } else { app.region.unwrap_or(Region::FULL) };
             if let Err(e) = win.present(damage, |cr, w, h| app.render(cr, w, h)) {
-                eprintln!("sima: 渲染失败: {e}");
+                eprintln!("sima: {}", tr!("Cannot draw: {e}", "渲染失败: {e}"));
                 break;
             }
             app.dirty = false;

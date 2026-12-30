@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::canvas::Tool;
+use crate::lang::tr;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -60,11 +61,11 @@ where
             }
             "-f" | "--filename" => match it.next() {
                 Some(v) => cfg.filename = Some(v),
-                None => return ParseResult::Error("缺少 -f/--filename 参数值".into()),
+                None => return ParseResult::Error(tr("-f/--filename needs a value", "缺少 -f/--filename 参数值").into()),
             },
             "-o" | "--output-filename" => match it.next() {
                 Some(v) => cfg.output_filename = Some(v),
-                None => return ParseResult::Error("缺少 -o/--output-filename 参数值".into()),
+                None => return ParseResult::Error(tr("-o/--output-filename needs a value", "缺少 -o/--output-filename 参数值").into()),
             },
             "--early-exit" => cfg.early_exit = true,
             "--fullscreen" => cfg.fullscreen = true,
@@ -72,18 +73,19 @@ where
             "--no-window-decoration" => cfg.no_window_decoration = true,
             "--copy-command" => match it.next() {
                 Some(v) => cfg.copy_command = Some(v),
-                None => return ParseResult::Error("缺少 --copy-command 参数值".into()),
+                None => return ParseResult::Error(tr("--copy-command needs a value", "缺少 --copy-command 参数值").into()),
             },
             "--initial-tool" => match it.next() {
                 Some(v) => match parse_tool(&v) {
                     Some(t) => cfg.initial_tool = t,
                     None => {
-                        return ParseResult::Error(format!(
+                        return ParseResult::Error(tr!(
+                            "Unknown tool '{v}' (one of: pointer/select, crop, brush, highlighter, arrow, rectangle, ellipse, line, mosaic, marker, text)",
                             "未知工具 '{v}'（可选: pointer/select, crop, brush, highlighter, arrow, rectangle, ellipse, line, mosaic, marker, text）"
                         ));
                     }
                 },
-                None => return ParseResult::Error("缺少 --initial-tool 参数值".into()),
+                None => return ParseResult::Error(tr("--initial-tool needs a value", "缺少 --initial-tool 参数值").into()),
             },
             s if s.starts_with("--filename=") => {
                 cfg.filename = Some(s["--filename=".len()..].to_string());
@@ -98,12 +100,12 @@ where
                 let v = &s["--initial-tool=".len()..];
                 match parse_tool(v) {
                     Some(t) => cfg.initial_tool = t,
-                    None => return ParseResult::Error(format!("未知工具 '{v}'")),
+                    None => return ParseResult::Error(tr!("Unknown tool '{v}'", "未知工具 '{v}'")),
                 }
             }
             "-" => cfg.filename = Some("-".into()),
             s if s.starts_with('-') => {
-                return ParseResult::Error(format!("未知选项: {s}（使用 --help 查看用法）"));
+                return ParseResult::Error(tr!("Unknown option: {s} (see --help)", "未知选项: {s}（使用 --help 查看用法）"));
             }
             path => {
                 if cfg.filename.is_none() {
@@ -133,7 +135,10 @@ fn parse_tool(s: &str) -> Option<Tool> {
 }
 
 pub fn help_text() -> String {
-    format!(
+    tr!(
+        "sima {} - Simple Image Annotator (Wayland-native, ultra-fast)\n\n\
+Usage:\n  sima [OPTIONS] [FILE | -]\n  grim -t ppm - | sima -f -\n\n\
+Options:\n  -f, --filename <PATH|->        Picture to open, '-' reads standard input; without it the clipboard is read\n  -o, --output-filename <FMT>    Where to save (%Y %m %d %H %M %S are filled in)\n      --initial-tool <TOOL>      Tool to start with (default: brush)\n      --fullscreen               Start fullscreen\n      --early-exit               Quit after copying or saving\n      --copy-command <CMD>       Command to copy with (reads a PNG from standard input)\n      --disable-notifications    Send no desktop notifications\n      --no-window-decoration     Start without a window border\n  -h, --help                     Show this help\n  -V, --version                  Show the version\n",
         "sima {} - Simple Image Annotator (Wayland-native, ultra-fast)\n\n\
 用法:\n  sima [选项] [文件路径 | -]\n  grim -t ppm - | sima -f -\n\n\
 选项:\n  -f, --filename <PATH|->        输入图片路径，'-' 表示从标准输入读取；省略则读取剪贴板\n  -o, --output-filename <FMT>    保存路径模板（支持 %Y %m %d %H %M %S）\n      --initial-tool <TOOL>      初始工具（默认 brush）\n      --fullscreen               全屏启动\n      --early-exit               复制或保存后立即退出\n      --copy-command <CMD>       自定义复制命令（从 stdin 读取 PNG）\n      --disable-notifications    禁用桌面通知\n      --no-window-decoration     无边框启动\n  -h, --help                     显示帮助\n  -V, --version                  显示版本\n",
