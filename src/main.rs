@@ -159,6 +159,9 @@ struct App {
 
     // Save path state & async native file chooser
     saved_path: Option<PathBuf>,
+    /// Where `-o` put this picture, and where it put those opened before it.
+    output: Option<PathBuf>,
+    outputs: Vec<PathBuf>,
     last_save_dir: Option<PathBuf>,
     initial_state: io::SavedState,
     png: Option<Vec<u8>>,
@@ -229,6 +232,8 @@ impl App {
             drag_has_moved: false,
             drag_patch: None,
             saved_path: None,
+            output: None,
+            outputs: Vec::new(),
             last_save_dir: cached.last_save_dir.clone(),
             initial_state: cached,
             png: None,
@@ -370,6 +375,7 @@ impl App {
         self.title_size = (0, 0);
         self.source = picture.file;
         self.saved_path = None;
+        self.outputs.extend(self.output.take());
         self.start = false;
         self.message.clear();
         self.toast = None;
@@ -683,7 +689,7 @@ impl App {
     }
 
     /// `chosen` in a dialog just now, or known from before.
-    fn save_to_path(&mut self, path: &Path, chosen: bool, win: &mut WaylandWindow) {
+    fn save_to_path(&mut self, path: &Path, chosen: bool, win: &mut WaylandWindow) -> bool {
         self.commit_text_edit(win);
         let (path, format) = io::target(path, chosen);
         let result = if format == Format::Png {
@@ -715,8 +721,12 @@ impl App {
                     self.show_toast(tr!("Saved: {display}", "已保存: {display}"));
                 }
                 self.saved_path = Some(path);
+                true
             }
-            Err(e) => self.show_toast(e),
+            Err(e) => {
+                self.show_toast(e);
+                false
+            }
         }
     }
 
@@ -724,8 +734,13 @@ impl App {
         self.commit_text_edit(win);
         if !force_dialog {
             if let Some(tpl) = self.cfg.output_filename.as_deref() {
-                let path = resolve_output_path(Some(tpl));
-                self.save_to_path(&path, false, win);
+                let mut path = resolve_output_path(Some(tpl));
+                if self.outputs.contains(&path) {
+                    path = self.output.clone().unwrap_or_else(|| io::beside(&path));
+                }
+                if self.save_to_path(&path, false, win) {
+                    self.output = Some(path);
+                }
                 return;
             }
             if let Some(existing) = self.saved_path.clone() {
@@ -777,7 +792,9 @@ impl App {
         let saving = chooser.save.is_some();
         self.chooser = None;
         match result {
-            Ok(Poll::Ready(Some(path))) if saving => self.save_to_path(&path, true, win),
+            Ok(Poll::Ready(Some(path))) if saving => {
+                self.save_to_path(&path, true, win);
+            }
             Ok(Poll::Ready(Some(path))) => self.load(Source::File(path), win),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && saving => {
                 // Nothing can ask, so it goes where nothing is in the way.
