@@ -1,10 +1,12 @@
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::task::Poll;
 
-use crate::ffi::{Failure, Refuse, Surface, check_size, decode_with_gdk_pixbuf};
+use crate::ffi::{Failure, Refuse, Surface, can_write, check_size, decode_with_gdk_pixbuf, encode_with_gdk_pixbuf};
 use crate::lang::tr;
 use crate::theme::Rgba;
 
@@ -199,14 +201,135 @@ fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, Failure> {
     Ok(surf)
 }
 
-/// Writes PNG bytes to `path`, creating its folder if needed.
-pub fn save_png(png: &[u8], path: &Path) -> Result<(), String> {
+fn explain(e: &std::io::Error) -> String {
+    let text = match e.kind() {
+        ErrorKind::PermissionDenied => tr("Permission denied", "没有权限"),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => tr("The disk is full", "磁盘已满"),
+        ErrorKind::ReadOnlyFilesystem => tr("The file system is read-only", "文件系统是只读的"),
+        _ => return e.to_string(),
+    };
+    text.into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Format {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+/// The format a file name asks for, if it can be written.
+fn format_of(path: &Path) -> Option<Format> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some(Format::Png),
+        "jpg" | "jpeg" => Some(Format::Jpeg),
+        "webp" if can_write("webp") => Some(Format::Webp),
+        _ => None,
+    }
+}
+
+/// What to write for a file name, and the name it gets: `.png` is added to one that asks for
+/// something else. `chosen` in a dialog, only the name without it was confirmed to be replaced.
+pub fn target(path: &Path, chosen: bool) -> (PathBuf, Format) {
+    if let Some(format) = format_of(path) {
+        return (path.to_owned(), format);
+    }
+    // Pipes and devices keep their names, and so does the output when it goes to a file.
+    let output = ["/dev/stdout", "/dev/fd", "/proc"].iter().any(|p| path.starts_with(p));
+    if output || std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return (path.to_owned(), Format::Png);
+    }
+    let name = path.file_name().unwrap_or_default();
+    let path = if chosen {
+        free_name(path, name, "png".as_ref())
+    } else {
+        path.with_file_name(joined(name, "", "png".as_ref()))
+    };
+    (path, Format::Png)
+}
+
+fn joined(stem: &OsStr, more: &str, extension: &OsStr) -> OsString {
+    let mut name = stem.to_owned();
+    name.push(more);
+    name.push(".");
+    name.push(extension);
+    name
+}
+
+/// The first name beside `path` that isn't taken: `stem.ext`, `stem-2.ext` and so on.
+fn free_name(path: &Path, stem: &OsStr, extension: &OsStr) -> PathBuf {
+    (1..)
+        .map(|n| path.with_file_name(joined(stem, &if n > 1 { format!("-{n}") } else { String::new() }, extension)))
+        .find(|p| p.symlink_metadata().is_err())
+        .unwrap()
+}
+
+/// What to call the annotated copy of a file. It never takes the place of the file.
+pub fn suggest(file: &Path) -> PathBuf {
+    let mut stem = file.file_stem().unwrap_or_default().to_owned();
+    stem.push(tr("-annotated", "-标注"));
+    let extension = file.extension().filter(|_| format_of(file).is_some());
+    free_name(file, &stem, extension.unwrap_or("png".as_ref()))
+}
+
+/// Encodes a picture as anything but PNG, which has its own writer.
+pub fn encode(surface: &Surface, format: Format) -> Result<Vec<u8>, String> {
+    match format {
+        Format::Png => surface.to_png_bytes(),
+        Format::Jpeg => encode_with_gdk_pixbuf(surface, c"jpeg"),
+        Format::Webp => encode_with_gdk_pixbuf(surface, c"webp"),
+    }
+}
+
+/// Writes `bytes` to `path`, creating its folder if needed.
+pub fn save(bytes: &[u8], path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| tr!("Cannot create the folder: {e}", "创建目录失败: {e}"))?;
     }
-    std::fs::write(path, png).map_err(|e| tr!("Cannot save: {e}", "保存失败: {e}"))
+    replace(bytes, path).map_err(|e| tr!("Cannot save: {}", "保存失败: {}", explain(&e)))
+}
+
+/// A file is only replaced once the new one is complete, so nothing can destroy it halfway.
+fn replace(bytes: &[u8], path: &Path) -> std::io::Result<()> {
+    let old = match File::options().write(true).open(path) {
+        Ok(mut file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return file.write_all(bytes);
+            }
+            Some(meta)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    // A link stays a link to the new file.
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&path) else { break };
+        path = path.parent().unwrap_or(Path::new("")).join(to);
+    }
+    let mut n = 0;
+    let (temporary, mut file) = loop {
+        let name = path.with_file_name(format!(".sima-{}-{n}.tmp", std::process::id()));
+        match File::create_new(&name) {
+            Ok(file) => break (name, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && n < 100 => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let mut finish = || {
+        file.write_all(bytes)?;
+        if let Some(old) = &old {
+            file.set_permissions(old.permissions())?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&temporary, &path)
+    };
+    finish().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
 }
 
 /// Copy PNG bytes to clipboard using custom command or `wl-copy --type image/png`.
@@ -325,7 +448,7 @@ impl SaveDialog {
         let Some(status) = status else { return Ok(Poll::Pending) };
         let chosen = String::from_utf8_lossy(&self.output);
         let path = chosen.trim();
-        Ok(Poll::Ready((status.success() && !path.is_empty()).then(|| ensure_png_ext(PathBuf::from(path)))))
+        Ok(Poll::Ready((status.success() && !path.is_empty()).then(|| PathBuf::from(path))))
     }
 }
 
@@ -336,13 +459,6 @@ impl Drop for SaveDialog {
             let _ = self.child.wait();
         }
     }
-}
-
-fn ensure_png_ext(mut p: PathBuf) -> PathBuf {
-    if p.extension().is_none() {
-        p.set_extension("png");
-    }
-    p
 }
 
 #[cfg(test)]
@@ -362,7 +478,7 @@ mod tests {
 
     #[test]
     fn chooser_distinguishes_completion_and_cancel() {
-        for (cmd, expected) in [("printf result", Some(PathBuf::from("result.png"))), ("exit 1", None)] {
+        for (cmd, expected) in [("printf result", Some(PathBuf::from("result"))), ("exit 1", None)] {
             let child = Command::new("sh").args(["-c", cmd]).stdout(Stdio::piped()).spawn().unwrap();
             let mut dialog = SaveDialog::from_child(child).unwrap();
             dialog.child.wait().unwrap();
@@ -418,5 +534,80 @@ mod tests {
         let mut png = Surface::new(1, 1).unwrap().to_png_bytes().unwrap();
         png[16..20].copy_from_slice(&50000u32.to_be_bytes());
         assert!(matches!(decode(&png).err().unwrap().reason, Reason::Said(_)));
+    }
+
+    /// An empty folder of a test's own.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sima-test-{}-{name}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_name_decides_the_format() {
+        let dir = folder("format");
+        let to = |name: &str, chosen| {
+            let (path, format) = target(&dir.join(name), chosen);
+            (path.file_name().unwrap().to_str().unwrap().to_string(), format)
+        };
+        for name in ["a.png", "a.PNG", "a.b.png"] {
+            assert_eq!(to(name, true), (name.into(), Format::Png));
+        }
+        assert_eq!(to("a.jpg", true), ("a.jpg".into(), Format::Jpeg));
+        assert_eq!(to("a.JPEG", true), ("a.JPEG".into(), Format::Jpeg));
+        assert_eq!(to("a", true), ("a.png".into(), Format::Png));
+        assert_eq!(to("a.gif", true), ("a.gif.png".into(), Format::Png));
+        assert_eq!(to("v1.2", false), ("v1.2.png".into(), Format::Png));
+        std::fs::write(dir.join("a.png"), "").unwrap();
+        // The dialog asked about "a", not about "a.png".
+        assert_eq!(to("a", true).0, "a-2.png");
+        assert_eq!(to("a", false).0, "a.png");
+        for path in ["/dev/null", "/dev/stdout"] {
+            assert_eq!(target(Path::new(path), true), (path.into(), Format::Png));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn suggests_names_that_are_free() {
+        let dir = folder("suggest");
+        let more = tr("-annotated", "-标注");
+        assert_eq!(suggest(&dir.join("cat.jpg")), dir.join(format!("cat{more}.jpg")));
+        assert_eq!(suggest(&dir.join("cat.gif")), dir.join(format!("cat{more}.png")));
+        assert_eq!(suggest(&dir.join("cat")), dir.join(format!("cat{more}.png")));
+        std::fs::write(dir.join(format!("cat{more}.jpg")), "").unwrap();
+        std::os::unix::fs::symlink("/nowhere", dir.join(format!("cat{more}-2.jpg"))).unwrap();
+        assert_eq!(suggest(&dir.join("cat.jpg")), dir.join(format!("cat{more}-3.jpg")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_keeps_mode_and_links_and_cleans_up() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = folder("replace");
+        let (file, link) = (dir.join("a.png"), dir.join("link.png"));
+        save(b"one", &file).unwrap();
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o640)).unwrap();
+        symlink("a.png", &link).unwrap();
+        symlink("new.png", dir.join("dangling.png")).unwrap();
+        save(b"two", &link).unwrap();
+        save(b"three", &dir.join("dangling.png")).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read(dir.join("new.png")).unwrap(), b"three");
+        // Protected files and folders in the way stay as they are.
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o440)).unwrap();
+        assert!(save(b"four", &file).is_err() && save(b"four", &dir).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        assert_eq!(names(&dir), ["a.png", "dangling.png", "link.png", "new.png"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

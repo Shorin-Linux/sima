@@ -96,6 +96,12 @@ unsafe extern "C" {
     fn pango_layout_get_pixel_size(layout: *mut c_void, width: *mut c_int, height: *mut c_int);
 }
 
+#[link(name = "glib-2.0")]
+unsafe extern "C" {
+    fn g_free(mem: *mut c_void);
+    fn g_slist_free(list: *mut c_void);
+}
+
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
     fn g_object_unref(obj: *mut c_void);
@@ -719,6 +725,88 @@ pub fn decode_with_gdk_pixbuf(bytes: &[u8], refuse: Refuse) -> Result<Surface, F
         surf.mark_dirty();
         drop(_loader);
         Ok(surf.oriented(turn)?)
+    }
+}
+
+/// Whether gdk-pixbuf can write this format.
+pub fn can_write(format: &str) -> bool {
+    #[repr(C)]
+    struct List {
+        data: *mut c_void,
+        next: *mut List,
+    }
+    let look = || unsafe {
+        let lib = Library::gdk_pixbuf()?;
+        let get_formats: extern "C" fn() -> *mut List = sym!(lib, "gdk_pixbuf_get_formats", _);
+        let get_name: extern "C" fn(*mut c_void) -> *mut c_char = sym!(lib, "gdk_pixbuf_format_get_name", _);
+        let is_writable: extern "C" fn(*mut c_void) -> c_int = sym!(lib, "gdk_pixbuf_format_is_writable", _);
+        let formats = get_formats();
+        let mut found = false;
+        let mut at = formats;
+        while !at.is_null() && !found {
+            let name = get_name((*at).data);
+            found = CStr::from_ptr(name).to_bytes() == format.as_bytes() && is_writable((*at).data) != 0;
+            g_free(name.cast());
+            at = (*at).next;
+        }
+        g_slist_free(formats.cast());
+        Ok::<bool, String>(found)
+    };
+    look().unwrap_or(false)
+}
+
+/// Encodes to a format of gdk-pixbuf's. JPEG has no transparency, so it gets a white ground.
+pub fn encode_with_gdk_pixbuf(surf: &Surface, format: &CStr) -> Result<Vec<u8>, String> {
+    let (w, h) = (surf.width() as usize, surf.height() as usize);
+    let jpeg = format == c"jpeg";
+    let channels = if jpeg { 3 } else { 4 };
+    let mut pixels = vec![0u8; w * h * channels];
+    for (dst, src) in pixels.chunks_exact_mut(w * channels).zip(surf.data().chunks_exact(surf.stride())) {
+        for (d, s) in dst.chunks_exact_mut(channels).zip(src.chunks_exact(4)) {
+            let a = s[3] as u32;
+            // Cairo stores premultiplied colour: white shows through, or it is made straight.
+            let f = |c: u8| match a {
+                255 => c,
+                _ if jpeg => (c as u32 + 255 - a).min(255) as u8,
+                0 => 0,
+                _ => ((c as u32 * 255 + a / 2) / a).min(255) as u8,
+            };
+            d[..3].copy_from_slice(&[f(s[2]), f(s[1]), f(s[0])]);
+            if !jpeg {
+                d[3] = s[3];
+            }
+        }
+    }
+    type New = extern "C" fn(*const u8, c_int, c_int, c_int, c_int, c_int, c_int, *const c_void, *const c_void) -> *mut c_void;
+    type Save = extern "C" fn(
+        *mut c_void,
+        *mut *mut c_void,
+        *mut usize,
+        *const c_char,
+        *const *const c_char,
+        *const *const c_char,
+        *mut *mut c_void,
+    ) -> c_int;
+    unsafe {
+        let lib = Library::gdk_pixbuf()?;
+        let new_from_data: New = sym!(lib, "gdk_pixbuf_new_from_data", _);
+        let save: Save = sym!(lib, "gdk_pixbuf_save_to_bufferv", _);
+        let has_alpha = !jpeg as c_int;
+        let pb = new_from_data(pixels.as_ptr(), 0, has_alpha, 8, w as c_int, h as c_int, (w * channels) as c_int, null(), null());
+        let failed = || tr("Cannot encode this picture format", "图片编码失败").to_string();
+        if pb.is_null() {
+            return Err(failed());
+        }
+        let _pb = Object(pb);
+        let (mut buf, mut len) = (null_mut(), 0);
+        let keys = [if jpeg { c"quality".as_ptr() } else { null() }, null()];
+        let values = [c"92".as_ptr(), null()];
+        if save(pb, &mut buf, &mut len, format.as_ptr(), keys.as_ptr(), values.as_ptr(), null_mut()) == 0 {
+            return Err(failed());
+        }
+        let bytes = std::slice::from_raw_parts(buf.cast::<u8>(), len).to_vec();
+        g_free(buf);
+        Ok(bytes)
     }
 }
 

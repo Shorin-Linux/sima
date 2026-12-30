@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use canvas::{Annotation, Canvas, PRESET_COLORS, Preview, Pt, Tool, draw_annotation, painted_bounds, snap_angle, snap_square, text_backing};
 use cli::{Config, ParseResult, parse_args, resolve_output_path};
 use ffi::{Context, Surface};
+use io::Format;
 use lang::tr;
 use theme::{Rgba, Theme};
 use ui::{
@@ -104,6 +105,8 @@ struct ToolbarCache {
 struct App {
     cfg: Config,
     title_base: String,
+    /// The file the picture was read from.
+    source: Option<PathBuf>,
     canvas: Canvas,
     text_edit: Option<TextEdit>,
     theme: Theme,
@@ -167,6 +170,7 @@ impl App {
         Self {
             cfg,
             title_base,
+            source: None,
             canvas,
             text_edit: None,
             theme: Theme::load(),
@@ -518,20 +522,27 @@ impl App {
         }
     }
 
-    fn save_to_path(&mut self, path: &Path, win: &mut WaylandWindow) {
+    /// `chosen` in a dialog just now, or known from before.
+    fn save_to_path(&mut self, path: &Path, chosen: bool, win: &mut WaylandWindow) {
         self.commit_text_edit(win);
-        match self.encode().and_then(|png| io::save_png(png, path)) {
+        let (path, format) = io::target(path, chosen);
+        let result = if format == Format::Png {
+            self.encode().and_then(|png| io::save(png, &path))
+        } else {
+            self.prepare_drag();
+            let surf = self.canvas.committed(&mut self.cached_cropped, &self.theme.font_family);
+            io::encode(surf, format).and_then(|bytes| io::save(&bytes, &path))
+        };
+        match result {
             Ok(()) => {
-                self.saved_path = Some(path.to_owned());
-                if let Some(parent) = path.parent()
+                // The next screenshot doesn't belong to the folder of a photo.
+                if self.source.is_none()
+                    && let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
                 {
                     self.last_save_dir = Some(parent.to_path_buf());
                 }
-                let display = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let display = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
                 io::notify(
                     self.cfg.disable_notifications,
                     "sima",
@@ -542,6 +553,7 @@ impl App {
                 } else {
                     self.show_toast(tr!("Saved: {display}", "已保存: {display}"));
                 }
+                self.saved_path = Some(path);
             }
             Err(e) => self.show_toast(e),
         }
@@ -552,11 +564,11 @@ impl App {
         if !force_dialog {
             if let Some(tpl) = self.cfg.output_filename.as_deref() {
                 let path = resolve_output_path(Some(tpl));
-                self.save_to_path(&path, win);
+                self.save_to_path(&path, false, win);
                 return;
             }
             if let Some(existing) = self.saved_path.clone() {
-                self.save_to_path(&existing, win);
+                self.save_to_path(&existing, false, win);
                 return;
             }
         }
@@ -564,28 +576,36 @@ impl App {
         if self.save_dialog.is_some() {
             return;
         }
-        let default_path = self
-            .saved_path
-            .clone()
-            .unwrap_or_else(|| {
-                let resolved = resolve_output_path(self.cfg.output_filename.as_deref());
-                if self.cfg.output_filename.is_none()
-                    && let Some(dir) = self.last_save_dir.as_ref()
-                    && dir.is_dir()
-                    && let Some(name) = resolved.file_name()
-                {
-                    return dir.join(name);
-                }
-                resolved
-            });
-
+        let default_path = self.suggested_path();
         match io::SaveDialog::open(&default_path) {
             Ok(dialog) => self.save_dialog = Some(dialog),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.save_to_path(&resolve_output_path(None), win);
+                // Nothing can ask, so it goes where nothing is in the way.
+                let path = self.source.as_deref().map_or_else(|| resolve_output_path(None), io::suggest);
+                self.save_to_path(&path, false, win);
             }
             Err(e) => self.show_toast(tr!("Could not open the file chooser: {e}", "打开文件选择器失败: {e}")),
         }
+    }
+
+    fn suggested_path(&self) -> PathBuf {
+        if let Some(path) = &self.saved_path {
+            return path.clone();
+        }
+        if self.cfg.output_filename.is_none()
+            && let Some(file) = &self.source
+        {
+            return io::suggest(file);
+        }
+        let resolved = resolve_output_path(self.cfg.output_filename.as_deref());
+        if self.cfg.output_filename.is_none()
+            && let Some(dir) = self.last_save_dir.as_ref()
+            && dir.is_dir()
+            && let Some(name) = resolved.file_name()
+        {
+            return dir.join(name);
+        }
+        resolved
     }
 
     fn poll_save_dialog(&mut self, win: &mut WaylandWindow) {
@@ -596,7 +616,7 @@ impl App {
         }
         self.save_dialog = None;
         match result {
-            Ok(Poll::Ready(Some(path))) => self.save_to_path(&path, win),
+            Ok(Poll::Ready(Some(path))) => self.save_to_path(&path, true, win),
             Err(e) => self.show_toast(tr!("Could not read from the file chooser: {e}", "文件选择器读取失败: {e}")),
             _ => {}
         }
@@ -1451,7 +1471,9 @@ fn main() {
         }
     };
 
+    let file = cfg.filename.as_ref().filter(|f| *f != "-").and_then(|f| std::path::absolute(f).ok());
     let mut app = App::new(cfg, base, source_name);
+    app.source = file;
 
     // connect() queued the initial Configure. Render it once via the normal loop.
     let mut title_size = (iw, ih);
