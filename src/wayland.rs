@@ -1,16 +1,17 @@
+use std::fs::File;
 use std::io::ErrorKind;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use wayland_backend::client::WaylandError;
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
     wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::{self, Shape as WpShape},
     wp_cursor_shape_manager_v1,
@@ -25,6 +26,7 @@ use wayland_protocols::wp::text_input::zv3::client::{
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
+use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2, zxdg_exporter_v2};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::ffi::{Context, Surface, Xkb};
@@ -33,6 +35,11 @@ use crate::lang::tr;
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 pub const BTN_MIDDLE: u32 = 0x112;
+
+/// The pictures taken from other programs, best first.
+const PICTURE_TYPES: [&str; 7] =
+    ["image/png", "image/tiff", "image/bmp", "image/x-bmp", "image/x-MS-bmp", "image/webp", "image/jpeg"];
+const FILE_TYPE: &str = "text/uri-list";
 
 /// How long a size must hold before unused buffer memory is given back.
 const RESIZE_SETTLED: Duration = Duration::from_millis(500);
@@ -62,7 +69,14 @@ impl CursorShape {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Something handed over by another program: a picture, or a list of files if `list`.
+#[derive(Debug)]
+pub struct Data {
+    pub from: File,
+    pub list: bool,
+}
+
+#[derive(Debug)]
 pub enum WlEvent {
     Configure { width: u32, height: u32 },
     ScaleChanged,
@@ -84,6 +98,9 @@ pub enum WlEvent {
     },
     ImePreedit(String),
     ImeCommit(String),
+    /// Something new is in the clipboard, see [`WaylandWindow::clipboard`].
+    Selection,
+    Dropped(Data),
 }
 
 /// Window area in logical pixels.
@@ -241,8 +258,27 @@ impl Drop for ShmSlot {
     }
 }
 
+type MimeTypes = Mutex<Vec<String>>;
+
+/// The best type on offer.
+fn wanted(offer: &wl_data_offer::WlDataOffer, files: bool) -> Option<&'static str> {
+    let types = offer.data::<MimeTypes>()?.lock().ok()?;
+    PICTURE_TYPES.into_iter().chain(files.then_some(FILE_TYPE)).find(|t| types.iter().any(|o| o == t))
+}
+
+fn receive(offer: &wl_data_offer::WlDataOffer, mime: &str) -> std::io::Result<Data> {
+    let (from, to) = std::io::pipe()?;
+    offer.receive(mime.into(), to.as_fd());
+    Ok(Data { from: OwnedFd::from(from).into(), list: mime == FILE_TYPE })
+}
+
 struct SeatEntry {
     seat: wl_seat::WlSeat,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    /// What the clipboard holds.
+    selection: Option<wl_data_offer::WlDataOffer>,
+    /// What is being dragged over the window.
+    drag: Option<wl_data_offer::WlDataOffer>,
     pointer: Option<wl_pointer::WlPointer>,
     cursor_shape_dev: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -263,6 +299,9 @@ impl SeatEntry {
     fn new(seat: wl_seat::WlSeat) -> Self {
         Self {
             seat,
+            data_device: None,
+            selection: None,
+            drag: None,
             pointer: None,
             cursor_shape_dev: None,
             keyboard: None,
@@ -300,9 +339,18 @@ pub struct WlState {
     text_input_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     fractional_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
+    data_mgr: Option<wl_data_device_manager::WlDataDeviceManager>,
+    exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
+    exported: Option<zxdg_exported_v2::ZxdgExportedV2>,
+    /// The name other programs know the window by, once it was asked for.
+    handle: String,
     /// Present when buffers may use any size, which enables true fractional scaling.
     viewport: Option<wp_viewport::WpViewport>,
     seats: Vec<SeatEntry>,
+    /// The seat of the last key.
+    key_seat: usize,
+    /// A drop whose data is still being read.
+    dropped: Option<wl_data_offer::WlDataOffer>,
 
     surface: Option<wl_surface::WlSurface>,
     xdg_surface: Option<xdg_surface::XdgSurface>,
@@ -341,8 +389,14 @@ impl WlState {
             text_input_mgr: None,
             fractional_mgr: None,
             viewporter: None,
+            data_mgr: None,
+            exporter: None,
+            exported: None,
+            handle: String::new(),
             viewport: None,
             seats: Vec::new(),
+            key_seat: 0,
+            dropped: None,
             surface: None,
             xdg_surface: None,
             xdg_toplevel: None,
@@ -443,6 +497,11 @@ impl WaylandWindow {
             state.decoration = Some(dec);
         }
 
+        if let Some(mgr) = state.data_mgr.clone() {
+            for (idx, entry) in state.seats.iter_mut().enumerate() {
+                entry.data_device = Some(mgr.get_data_device(&entry.seat, &qh, idx));
+            }
+        }
         if let Some(ti_mgr) = state.text_input_mgr.clone() {
             for entry in &mut state.seats {
                 entry.text_input = Some(ti_mgr.get_text_input(&entry.seat, &qh, ()));
@@ -516,6 +575,33 @@ impl WaylandWindow {
         if let Some(tl) = self.state.xdg_toplevel.as_ref() {
             tl.set_title(title.to_string());
         }
+    }
+
+    /// What is in the clipboard, if it's a picture or, with `files`, a list of files.
+    pub fn clipboard(&self, files: bool) -> std::io::Result<Option<Data>> {
+        let Some(offer) = self.state.seats.get(self.state.key_seat).and_then(|s| s.selection.as_ref()) else {
+            return Ok(None);
+        };
+        wanted(offer, files).map(|mime| receive(offer, mime)).transpose()
+    }
+
+    /// Tells the program something was dragged from that its data was read.
+    pub fn finish_drop(&mut self) {
+        if let Some(offer) = self.state.dropped.take() {
+            if offer.version() >= 3 {
+                offer.finish();
+            }
+            offer.destroy();
+        }
+    }
+
+    /// The name another program's dialog can use to belong to this window. Empty if there is none.
+    pub fn exported_handle(&mut self) -> String {
+        if let (None, Some(exporter), Some(surface)) = (&self.state.exported, &self.state.exporter, &self.state.surface) {
+            self.state.exported = Some(exporter.export_toplevel(surface, &self.qh, ()));
+            let _ = self.queue.roundtrip(&mut self.state);
+        }
+        self.state.handle.clone()
     }
 
     pub fn set_cursor(&mut self, shape: CursorShape) {
@@ -669,7 +755,8 @@ impl WaylandWindow {
     }
 
     /// Poll for Wayland events, blocking up to `timeout_ms` (`-1` = wait forever, `0` = non-blocking).
-    pub fn poll_events(&mut self, timeout_ms: i32, dialog_fd: Option<BorrowedFd<'_>>) -> Result<Vec<WlEvent>, String> {
+    /// Something to read from any of `others` ends the wait as well.
+    pub fn poll_events(&mut self, timeout_ms: i32, others: [Option<BorrowedFd<'_>>; 2]) -> Result<Vec<WlEvent>, String> {
         let next = self.state.seats.iter().filter_map(|s| s.repeat).map(|r| r.1).min();
         let timeout_ms = next.map_or(timeout_ms, |at| {
             let ms = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
@@ -689,13 +776,15 @@ impl WaylandWindow {
         // either can unblock a pending redraw. Never sleep through them.
         if dispatched == 0 && self.state.events.is_empty() && timeout_ms != 0 {
             if let Some(guard) = self.queue.prepare_read() {
+                let other = |fd: Option<BorrowedFd>| libc::pollfd {
+                    fd: fd.map_or(-1, |fd| fd.as_raw_fd()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
                 let mut fds = [
                     libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: interest, revents: 0 },
-                    libc::pollfd {
-                        fd: dialog_fd.map_or(-1, |fd| fd.as_raw_fd()),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
+                    other(others[0]),
+                    other(others[1]),
                 ];
                 let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
                 let pfd = fds[0];
@@ -796,6 +885,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                 "wp_fractional_scale_manager_v1" => {
                     state.fractional_mgr = Some(registry.bind(name, 1, qh, ()));
                 }
+                "wl_data_device_manager" => {
+                    state.data_mgr = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                "zxdg_exporter_v2" => {
+                    state.exporter = Some(registry.bind(name, 1, qh, ()));
+                }
                 "wp_viewporter" => {
                     state.viewporter = Some(registry.bind(name, 1, qh, ()));
                 }
@@ -825,7 +920,96 @@ ignore_events!(
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
     wp_viewporter::WpViewporter,
     wp_viewport::WpViewport,
+    wl_data_device_manager::WlDataDeviceManager,
+    zxdg_exporter_v2::ZxdgExporterV2,
 );
+
+impl Dispatch<zxdg_exported_v2::ZxdgExportedV2, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_exported_v2::ZxdgExportedV2,
+        event: zxdg_exported_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_exported_v2::Event::Handle { handle } = event {
+            state.handle = handle;
+        }
+    }
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, MimeTypes> for WlState {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        types: &MimeTypes,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event
+            && let Ok(mut types) = types.lock()
+        {
+            types.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, usize> for WlState {
+    event_created_child!(WlState, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, MimeTypes::default()),
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        &idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(entry) = state.seats.get_mut(idx) else { return };
+        match event {
+            wl_data_device::Event::Selection { id } => {
+                if let Some(old) = std::mem::replace(&mut entry.selection, id) {
+                    old.destroy();
+                }
+                state.events.push(WlEvent::Selection);
+            }
+            wl_data_device::Event::Enter { serial, id: Some(offer), .. } => {
+                let mime = wanted(&offer, true);
+                offer.accept(serial, mime.map(String::from));
+                if offer.version() >= 3 {
+                    let action = match mime {
+                        Some(_) => wl_data_device_manager::DndAction::Copy,
+                        None => wl_data_device_manager::DndAction::None,
+                    };
+                    offer.set_actions(action, action);
+                }
+                entry.drag = Some(offer);
+            }
+            wl_data_device::Event::Leave => {
+                if let Some(offer) = entry.drag.take() {
+                    offer.destroy();
+                }
+            }
+            wl_data_device::Event::Drop => {
+                let Some(offer) = entry.drag.take() else { return };
+                match wanted(&offer, true).map(|mime| receive(&offer, mime)) {
+                    Some(Ok(data)) => {
+                        if let Some(old) = state.dropped.replace(offer) {
+                            old.destroy();
+                        }
+                        state.events.push(WlEvent::Dropped(data));
+                    }
+                    _ => offer.destroy(),
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WlState {
     fn event(
@@ -1188,6 +1372,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, usize> for WlState {
                     entry.repeat = None;
                 }
                 let ev = entry.key_event(key, pressed, false);
+                state.key_seat = idx;
                 state.events.push(ev);
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {

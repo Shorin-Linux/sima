@@ -2,9 +2,11 @@
 mod lang;
 
 mod canvas;
+mod chooser;
 mod cli;
 mod ffi;
 mod io;
+mod job;
 mod png;
 mod theme;
 mod ui;
@@ -16,14 +18,15 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use canvas::{Annotation, Canvas, PRESET_COLORS, Preview, Pt, Tool, draw_annotation, painted_bounds, snap_angle, snap_square, text_backing};
+use chooser::Chooser;
 use cli::{Config, ParseResult, parse_args, resolve_output_path};
-use ffi::{Context, Surface};
-use io::Format;
+use ffi::{Context, Failure, Reason, Surface};
+use io::{Format, Load, Picture, Source};
 use lang::tr;
 use theme::{Rgba, Theme};
 use ui::{
-    ContextMenu, MAX_FONT, MAX_STROKE, MIN_FONT, MIN_STROKE, MenuAction, ToolbarLayout, UiAction,
-    draw_context_menu, draw_toast, draw_toolbar, slider_track_span, t_to_size,
+    ContextMenu, Question, MAX_FONT, MAX_STROKE, MIN_FONT, MIN_STROKE, MenuAction, ToolbarLayout, UiAction,
+    draw_context_menu, draw_start, draw_toast, draw_toolbar, inside, slider_track_span, start_button, t_to_size,
 };
 use wayland::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorShape, Region, WaylandWindow, WlEvent};
 
@@ -32,9 +35,15 @@ const XK_BACKSPACE: u32 = 0xff08;
 const XK_TAB: u32 = 0xff09;
 const XK_RETURN: u32 = 0xff0d;
 const XK_ESCAPE: u32 = 0xff1b;
+const XK_LEFT: u32 = 0xff51;
+const XK_RIGHT: u32 = 0xff53;
+const XK_LEFT_TAB: u32 = 0xfe20;
 const XK_DELETE: u32 = 0xffff;
 const XK_KP_ENTER: u32 = 0xff8d;
 const XK_SPACE: u32 = 0x0020;
+
+/// How long to wait for the picture before showing the window without it.
+const PATIENCE: Duration = Duration::from_millis(700);
 
 struct View {
     zoom: f64,
@@ -105,8 +114,24 @@ struct ToolbarCache {
 struct App {
     cfg: Config,
     title_base: String,
+    /// The picture size in the window title.
+    title_size: (u32, u32),
+    /// There is no picture yet: the window only offers to open one.
+    start: bool,
+    /// The line in that window.
+    message: String,
     /// The file the picture was read from.
     source: Option<PathBuf>,
+    load: Option<Load>,
+    /// When to say that opening takes a while.
+    slow_at: Option<Instant>,
+    /// The picture to open with was named in a terminal, so that is where a failure belongs.
+    terminal: bool,
+    fatal: Option<String>,
+    /// Until then, a picture that turns up in the clipboard is opened.
+    paste_until: Option<Instant>,
+    /// A new picture that waits for an answer.
+    question: Option<(Question, Picture)>,
     canvas: Canvas,
     text_edit: Option<TextEdit>,
     theme: Theme,
@@ -137,8 +162,9 @@ struct App {
     last_save_dir: Option<PathBuf>,
     initial_state: io::SavedState,
     png: Option<Vec<u8>>,
-    save_dialog: Option<io::SaveDialog>,
+    chooser: Option<Chooser>,
     has_copied: bool,
+    has_saved: bool,
 
     // Toast & lifecycle
     toast: Option<(String, Instant)>,
@@ -170,7 +196,16 @@ impl App {
         Self {
             cfg,
             title_base,
+            title_size: (0, 0),
+            start: false,
+            message: String::new(),
             source: None,
+            load: None,
+            slow_at: None,
+            terminal: false,
+            fatal: None,
+            paste_until: None,
+            question: None,
             canvas,
             text_edit: None,
             theme: Theme::load(),
@@ -197,8 +232,9 @@ impl App {
             last_save_dir: cached.last_save_dir.clone(),
             initial_state: cached,
             png: None,
-            save_dialog: None,
+            chooser: None,
             has_copied: false,
+            has_saved: false,
             toast: None,
             last_theme_check: Instant::now(),
             dirty: true,
@@ -277,8 +313,14 @@ impl App {
         }
         self.preview = None;
         self.cached_cropped = None;
+        self.changed();
+    }
+
+    /// The picture isn't what was last encoded, copied or saved.
+    fn changed(&mut self) {
         self.png = None;
         self.has_copied = false;
+        self.has_saved = false;
         self.dirty = true;
     }
 
@@ -290,14 +332,132 @@ impl App {
             let ann = self.canvas.annotations.last().unwrap();
             draw_annotation(surf, ann, -(crop.x as f64), -(crop.y as f64), &self.theme.font_family);
         }
-        self.png = None;
-        self.has_copied = false;
-        self.dirty = true;
+        self.changed();
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_millis(2200)));
         self.dirty = true;
+    }
+
+    /// Says something in the window without a picture, or above the picture.
+    fn tell(&mut self, msg: String) {
+        if self.start {
+            self.message = msg;
+            self.dirty = true;
+        } else {
+            self.show_toast(msg);
+        }
+    }
+
+    /// Whether another picture would destroy work that is nowhere else.
+    fn unsaved(&self) -> bool {
+        let base = &self.canvas.base;
+        let untouched = self.canvas.annotations.is_empty()
+            && self.canvas.crop == canvas::CropRect::full(base.width(), base.height());
+        !(self.start || self.has_copied || self.has_saved || untouched)
+    }
+
+    /// Shows another picture, with the tool and its settings as they are.
+    fn open(&mut self, picture: Picture) {
+        let mut canvas = Canvas::new(picture.surface, self.canvas.tool);
+        canvas.color = self.canvas.color;
+        canvas.stroke_width = self.canvas.stroke_width;
+        canvas.font_size = self.canvas.font_size;
+        canvas.filled = self.canvas.filled;
+        self.canvas = canvas;
+        self.title_base = picture.name;
+        self.title_size = (0, 0);
+        self.source = picture.file;
+        self.saved_path = None;
+        self.start = false;
+        self.message.clear();
+        self.toast = None;
+        self.view = View::new();
+        self.context_menu = None;
+        self.last_hover_action = None;
+        self.dragging_ann = None;
+        // It would save the new picture in the place meant for the old one.
+        if self.chooser.as_ref().is_some_and(|c| c.save.is_some()) {
+            self.chooser = None;
+        }
+        self.invalidate_cache();
+    }
+
+    /// Starts to read a picture. It takes the place of one still being read.
+    fn load(&mut self, source: Source, win: &mut WaylandWindow) {
+        if !matches!(source, Source::Data { dropped: true, .. }) {
+            win.finish_drop();
+        }
+        self.paste_until = None;
+        self.terminal = false;
+        match Load::start(source) {
+            Ok(load) => {
+                self.load = Some(load);
+                self.slow_at = Some(Instant::now() + Duration::from_millis(300));
+            }
+            Err(failure) => self.load_failed(failure),
+        }
+    }
+
+    fn load_failed(&mut self, failure: Failure) {
+        if self.terminal {
+            self.fatal = Some(failure.text);
+            self.should_exit = true;
+        } else if let Reason::Said(text) = failure.reason {
+            self.tell(text);
+        }
+    }
+
+    /// Whether the pointer is in the middle of something that must not be interrupted.
+    fn holding(&self) -> bool {
+        self.left_down || self.panning || self.dragging_slider
+    }
+
+    fn poll_load(&mut self, win: &mut WaylandWindow) {
+        if self.holding() {
+            return;
+        }
+        let Some(result) = self.load.as_ref().and_then(Load::poll) else {
+            if self.slow_at.is_some_and(|at| at <= Instant::now()) {
+                self.slow_at = None;
+                self.tell(tr("Opening…", "正在打开…").into());
+                // It stays until there is a result.
+                if let Some((_, until)) = &mut self.toast {
+                    *until += Duration::from_secs(3600);
+                }
+            }
+            return;
+        };
+        self.load = None;
+        self.slow_at = None;
+        self.message.clear();
+        self.toast = None;
+        self.dirty = true;
+        win.finish_drop();
+        match result {
+            Ok(picture) => {
+                self.commit_text_edit(win);
+                self.context_menu = None;
+                if self.unsaved() {
+                    self.question = Some((Question { focus: 0 }, picture));
+                } else {
+                    self.open(picture);
+                }
+            }
+            Err(failure) => self.load_failed(failure),
+        }
+        self.terminal = false;
+    }
+
+    /// Opens what is in the clipboard. `asked` for by the user, or just looked at the start.
+    fn paste(&mut self, asked: bool, win: &mut WaylandWindow) {
+        match win.clipboard(asked) {
+            Ok(Some(data)) => self.load(Source::Data { from: data.from, list: data.list, dropped: false }, win),
+            Ok(None) if asked => self.tell(tr("No picture in the clipboard", "剪贴板中没有图片").into()),
+            Ok(None) => {}
+            Err(e) => self.tell(tr!("Cannot read the picture: {e}", "读取图片失败: {e}")),
+        }
     }
 
     fn bottom_reserve(&mut self, win_w: f64, win_h: f64) -> f64 {
@@ -535,6 +695,7 @@ impl App {
         };
         match result {
             Ok(()) => {
+                self.has_saved = true;
                 // The next screenshot doesn't belong to the folder of a photo.
                 if self.source.is_none()
                     && let Some(parent) = path.parent()
@@ -542,7 +703,7 @@ impl App {
                 {
                     self.last_save_dir = Some(parent.to_path_buf());
                 }
-                let display = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                let display = io::short_name(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
                 io::notify(
                     self.cfg.disable_notifications,
                     "sima",
@@ -572,20 +733,8 @@ impl App {
                 return;
             }
         }
-
-        if self.save_dialog.is_some() {
-            return;
-        }
-        let default_path = self.suggested_path();
-        match io::SaveDialog::open(&default_path) {
-            Ok(dialog) => self.save_dialog = Some(dialog),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Nothing can ask, so it goes where nothing is in the way.
-                let path = self.source.as_deref().map_or_else(|| resolve_output_path(None), io::suggest);
-                self.save_to_path(&path, false, win);
-            }
-            Err(e) => self.show_toast(tr!("Could not open the file chooser: {e}", "打开文件选择器失败: {e}")),
-        }
+        let suggested = self.suggested_path();
+        self.choose(Some(suggested), win);
     }
 
     fn suggested_path(&self) -> PathBuf {
@@ -608,21 +757,121 @@ impl App {
         resolved
     }
 
-    fn poll_save_dialog(&mut self, win: &mut WaylandWindow) {
-        let Some(dialog) = self.save_dialog.as_mut() else { return };
-        let result = dialog.poll();
+    /// Asks where to save, or without a suggestion which picture to open. One question at a time.
+    fn choose(&mut self, save: Option<PathBuf>, win: &mut WaylandWindow) {
+        if self.chooser.is_some() {
+            return;
+        }
+        match Chooser::open(save, win.exported_handle()) {
+            Ok(chooser) => self.chooser = Some(chooser),
+            Err(e) => self.tell(tr!("Could not open the file chooser: {e}", "打开文件选择器失败: {e}")),
+        }
+    }
+
+    fn poll_chooser(&mut self, win: &mut WaylandWindow) {
+        let Some(chooser) = self.chooser.as_mut() else { return };
+        let result = chooser.poll();
         if matches!(result, Ok(Poll::Pending)) {
             return;
         }
-        self.save_dialog = None;
+        let saving = chooser.save.is_some();
+        self.chooser = None;
         match result {
-            Ok(Poll::Ready(Some(path))) => self.save_to_path(&path, true, win),
-            Err(e) => self.show_toast(tr!("Could not read from the file chooser: {e}", "文件选择器读取失败: {e}")),
+            Ok(Poll::Ready(Some(path))) if saving => self.save_to_path(&path, true, win),
+            Ok(Poll::Ready(Some(path))) => self.load(Source::File(path), win),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && saving => {
+                // Nothing can ask, so it goes where nothing is in the way.
+                let path = self.source.as_deref().map_or_else(|| resolve_output_path(None), io::suggest);
+                self.save_to_path(&path, false, win);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.tell(
+                tr("No file chooser found (xdg-desktop-portal, zenity or kdialog)", "没有可用的文件选择器（xdg-desktop-portal、zenity 或 kdialog）").into(),
+            ),
+            Err(e) => self.tell(tr!("Could not read from the file chooser: {e}", "文件选择器读取失败: {e}")),
             _ => {}
         }
     }
 
+    /// Whether there are only a few buttons in the window, instead of a picture to work on.
+    fn has_panel(&self) -> bool {
+        self.start || self.question.is_some()
+    }
+
+    /// The button of the start window or of the question at the pointer.
+    fn panel_hit(&self, ww: f64, wh: f64) -> Option<usize> {
+        let at = self.pointer?;
+        let font = &self.theme.font_family;
+        if self.question.is_none() {
+            return inside(start_button(font, ww, wh), at).then_some(0);
+        }
+        let scratch = Surface::new(1, 1).ok()?;
+        Question::layout(&scratch.context(), font, ww, wh).buttons.iter().position(|&b| inside(b, at))
+    }
+
+    fn press_panel(&mut self, button: usize, win: &mut WaylandWindow) {
+        match self.question.take() {
+            Some((_, picture)) if button == 1 => self.open(picture),
+            Some(_) => self.dirty = true,
+            None => self.choose(None, win),
+        }
+    }
+
+    /// Pointer and keys while there is no picture to work on, or a question about it.
+    fn handle_panel_event(&mut self, ev: WlEvent, win: &mut WaylandWindow) {
+        let (ww, wh) = (win.width() as f64, win.height() as f64);
+        let before = self.panel_hit(ww, wh);
+        match ev {
+            WlEvent::PointerEnter { x, y } | WlEvent::PointerMotion { x, y } => self.pointer = Some((x, y)),
+            WlEvent::PointerLeave => self.pointer = None,
+            WlEvent::PointerButton { button: BTN_LEFT, pressed: true } => {
+                if let Some(button) = before {
+                    self.press_panel(button, win);
+                }
+                return;
+            }
+            WlEvent::Key { sym, pressed, repeat: false, ctrl, shift, alt: false, .. } => {
+                self.shift_down = shift;
+                if sym == XK_SPACE && !pressed {
+                    self.space_down = false;
+                }
+                if !pressed {
+                    return;
+                }
+                let focus = self.question.as_mut().map(|(q, _)| &mut q.focus);
+                match (sym, focus) {
+                    (0x0071 | 0x0051, _) if ctrl => self.should_exit = true, // Ctrl+Q
+                    (0x006f | 0x004f, None) if ctrl => self.choose(None, win), // Ctrl+O
+                    (0x0076 | 0x0056, None) if ctrl => self.paste(true, win), // Ctrl+V
+                    _ if ctrl => {}
+                    (XK_ESCAPE, None) => self.should_exit = true,
+                    (XK_ESCAPE, _) => self.press_panel(0, win),
+                    (XK_TAB | XK_LEFT_TAB | XK_LEFT | XK_RIGHT, Some(focus)) => {
+                        *focus = match sym {
+                            XK_LEFT => 0,
+                            XK_RIGHT => 1,
+                            _ => 1 - *focus,
+                        };
+                        self.dirty = true;
+                    }
+                    (XK_RETURN | XK_KP_ENTER | XK_SPACE, focus) => {
+                        let button = focus.map_or(0, |f| *f);
+                        self.press_panel(button, win);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            _ => return,
+        }
+        if self.panel_hit(ww, wh) != before {
+            self.dirty = true;
+        }
+    }
+
     fn compute_cursor(&mut self, win_w: f64, win_h: f64) -> CursorShape {
+        if self.has_panel() {
+            return if self.panel_hit(win_w, win_h).is_some() { CursorShape::Pointer } else { CursorShape::Default };
+        }
         if self.panning || self.dragging_slider {
             return CursorShape::Grabbing;
         }
@@ -737,6 +986,13 @@ impl App {
             WlEvent::Close => {
                 self.should_exit = true;
             }
+            WlEvent::Selection => {
+                if self.paste_until.take().is_some_and(|until| Instant::now() < until) {
+                    self.paste(false, win);
+                }
+            }
+            WlEvent::Dropped(data) => self.load(Source::Data { from: data.from, list: data.list, dropped: true }, win),
+            ev if self.has_panel() => self.handle_panel_event(ev, win),
             WlEvent::PointerEnter { x, y } => {
                 self.pointer = Some((x, y));
                 self.update_hover_dirty(x, y, ww, wh);
@@ -1208,6 +1464,8 @@ impl App {
                 0x0079 | 0x0059 => {                                           // Ctrl+Y
                     self.do_redo(ww, wh);
                 }
+                0x006f | 0x004f => self.choose(None, win),                     // Ctrl+O
+                0x0076 | 0x0056 => self.paste(true, win),                      // Ctrl+V
                 0x0071 | 0x0051 => self.should_exit = true,                    // Ctrl+Q
                 _ => {}
             }
@@ -1270,11 +1528,14 @@ impl App {
     }
 
     fn render(&mut self, cr: &Context, win_w: f64, win_h: f64) {
-        self.ensure_fit(win_w, win_h);
-
         // Backdrop
         cr.set_color(self.theme.bg);
         cr.paint();
+        if self.start {
+            draw_start(cr, &self.message, &self.theme, self.pointer, win_w, win_h);
+            return;
+        }
+        self.ensure_fit(win_w, win_h);
 
         let (iw, ih) = self.canvas.img_size();
         let draw_w = iw as f64 * self.view.zoom;
@@ -1379,13 +1640,17 @@ impl App {
         // Bottom floating responsive toolbar
         if self.show_toolbar {
             let layout = self.toolbar(win_w, win_h);
-            let hover = if self.context_menu.is_some() { None } else { self.pointer };
+            let hover = if self.context_menu.is_some() || self.question.is_some() { None } else { self.pointer };
             draw_toolbar(cr, &layout, &self.canvas, &self.theme, hover, self.dragging_slider, win_w);
         }
 
         // Right-click context menu
         if let Some(menu) = self.context_menu.as_ref() {
             draw_context_menu(cr, menu, &self.theme, self.pointer);
+        }
+
+        if let Some((question, _)) = &self.question {
+            question.draw(cr, &self.theme, self.pointer, win_w, win_h);
         }
 
         // Top toast
@@ -1419,7 +1684,7 @@ fn repeats(sym: u32, ctrl: bool, alt: bool, typing: bool) -> bool {
 }
 
 fn main() {
-    let cfg = match parse_args(std::env::args()) {
+    let cfg = match parse_args(std::env::args_os()) {
         ParseResult::Run(c) => c,
         ParseResult::Help(h) => {
             print!("{h}");
@@ -1435,26 +1700,60 @@ fn main() {
         }
     };
 
-    let refuse = |failure: ffi::Failure| {
-        eprintln!("sima: {}", failure.text);
-        std::process::exit(1)
+    let source = match &cfg.filename {
+        None => Source::Clipboard,
+        Some(path) if path.as_os_str() == "-" => Source::Stdin,
+        Some(path) => Source::File(path.clone()),
     };
-    let (base, source_name) = match io::load_image(cfg.filename.as_deref(), &refuse) {
-        Ok(v) => v,
-        Err(ffi::Failure { text: e, .. }) => {
-            eprintln!("sima: {e}");
-            // Started from a menu or a shortcut, nobody sees the line above.
-            if cfg.filename.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-                io::notify(cfg.disable_notifications, "sima", e.split(['（', '(']).next().unwrap_or(&e));
+    // Whoever writes into a pipe may be waiting for the user, like a screenshot of an area.
+    // A window in the way would be wrong.
+    let patience = match &source {
+        Source::Stdin => None,
+        Source::File(path) if !path.is_file() => None,
+        _ => Some(PATIENCE),
+    };
+    let from_clipboard = cfg.filename.is_none();
+    let terminal = matches!(source, Source::File(_)) && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let (first, load) = match Load::start(source) {
+        Ok(load) => match load.wait(patience) {
+            None => (None, Some(load)),
+            first => (first, None),
+        },
+        Err(failure) => (Some(Err(failure)), None),
+    };
+    let mut message = String::new();
+    let mut paste_until = None;
+    let picture = match first {
+        Some(Ok(picture)) => Some(picture),
+        Some(Err(failure)) => {
+            if from_clipboard {
+                // wl-paste only looked for a PNG, if it's installed at all.
+                paste_until = Some(Instant::now() + Duration::from_secs(1));
+            } else if failure.reason != Reason::Empty {
+                eprintln!("sima: {}", failure.text);
+                if terminal {
+                    std::process::exit(1);
+                }
+                message = match failure.reason {
+                    Reason::Said(text) => text,
+                    _ => tr("What came in is not a picture", "输入的内容不是图片").into(),
+                };
             }
-            std::process::exit(1);
+            None
+        }
+        None => {
+            message = tr("Opening…", "正在打开…").into();
+            None
         }
     };
 
-    let (iw, ih) = (base.width(), base.height());
-    let init_w = (iw + 80).clamp(720, 1440);
-    let init_h = (ih + 140).clamp(500, 940);
-    let title = format!("sima — {source_name} ({iw}×{ih})");
+    let (init_w, init_h, title) = match &picture {
+        Some(p) => {
+            let (iw, ih) = (p.surface.width(), p.surface.height());
+            ((iw + 80).clamp(720, 1440), (ih + 140).clamp(500, 940), format!("sima — {} ({iw}×{ih})", p.name))
+        }
+        None => (960, 640, "sima".to_string()),
+    };
 
     let mut win = match WaylandWindow::connect(
         &title,
@@ -1471,13 +1770,26 @@ fn main() {
         }
     };
 
-    let file = cfg.filename.as_ref().filter(|f| *f != "-").and_then(|f| std::path::absolute(f).ok());
-    let mut app = App::new(cfg, base, source_name);
-    app.source = file;
+    let mut app = match picture {
+        Some(p) => {
+            let mut app = App::new(cfg, p.surface, p.name);
+            app.title_size = app.canvas.img_size();
+            app.source = p.file;
+            app
+        }
+        None => {
+            let nothing = Surface::new(1, 1).unwrap_or_else(|e| {
+                eprintln!("sima: {e}");
+                std::process::exit(1);
+            });
+            let mut app = App::new(cfg, nothing, String::new());
+            app.start = true;
+            (app.message, app.load, app.terminal, app.paste_until) = (message, load, terminal, paste_until);
+            app
+        }
+    };
 
     // connect() queued the initial Configure. Render it once via the normal loop.
-    let mut title_size = (iw, ih);
-
     while !app.should_exit {
         // Compute poll timeout (for toast auto-hide, async file dialog, or theme live reload)
         let mut timeout_ms: i32 = 1500;
@@ -1492,13 +1804,19 @@ fn main() {
                 timeout_ms = timeout_ms.min(rem.max(10));
             }
         }
-        let dialog_fd = app.save_dialog.as_ref().and_then(io::SaveDialog::fd);
+        if let Some(at) = app.slow_at {
+            let rem = at.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
+            timeout_ms = timeout_ms.min(rem);
+        }
+        let chooser_fd = app.chooser.as_ref().and_then(Chooser::fd);
         // A chooser can close stdout just before it exits. Don't poll a hung-up fd.
-        if app.save_dialog.is_some() && dialog_fd.is_none() {
+        if app.chooser.is_some() && chooser_fd.is_none() {
             timeout_ms = timeout_ms.min(80);
         }
+        // A picture that has to wait would end every wait at once.
+        let load_fd = app.load.as_ref().filter(|_| !app.holding()).map(Load::fd);
 
-        let events = match win.poll_events(timeout_ms, dialog_fd) {
+        let events = match win.poll_events(timeout_ms, [chooser_fd, load_fd]) {
             Ok(ev) => ev,
             Err(e) => {
                 eprintln!("sima: {e}");
@@ -1517,7 +1835,8 @@ fn main() {
         if app.should_exit {
             break;
         }
-        app.poll_save_dialog(&mut win);
+        app.poll_chooser(&mut win);
+        app.poll_load(&mut win);
         if app.should_exit {
             break;
         }
@@ -1544,9 +1863,9 @@ fn main() {
         // Update window title if crop changed
         if (app.dirty || app.region.is_some()) && win.can_present() {
             let (cw, ch) = app.canvas.img_size();
-            if title_size != (cw, ch) {
+            if !app.start && app.title_size != (cw, ch) {
                 win.set_title(&format!("sima — {} ({cw}×{ch})", app.title_base));
-                title_size = (cw, ch);
+                app.title_size = (cw, ch);
             }
             let damage = if app.dirty { Region::FULL } else { app.region.unwrap_or(Region::FULL) };
             if let Err(e) = win.present(damage, |cr, w, h| app.render(cr, w, h)) {
@@ -1560,9 +1879,16 @@ fn main() {
         }
     }
 
-    app.save_dialog = None;
-    app.copy_on_exit_if_needed(&mut win);
+    app.chooser = None;
+    app.load = None;
+    if !app.start {
+        app.copy_on_exit_if_needed(&mut win);
+    }
     app.persist_state();
+    if let Some(text) = app.fatal {
+        eprintln!("sima: {text}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

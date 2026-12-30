@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,7 +8,7 @@ use crate::lang::tr;
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Input path (`None` -> clipboard, `Some("-")` -> stdin, `Some(path)` -> file).
-    pub filename: Option<String>,
+    pub filename: Option<PathBuf>,
     /// Output filename template (supports %Y %m %d %H %M %S).
     pub output_filename: Option<String>,
     /// Exit immediately after copy or save.
@@ -49,22 +50,24 @@ pub enum ParseResult {
 pub fn parse_args<I, S>(args: I) -> ParseResult
 where
     I: IntoIterator<Item = S>,
-    S: Into<String>,
+    S: Into<OsString>,
 {
     let mut cfg = Config::default();
     let mut it = args.into_iter().map(Into::into).skip(1);
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
+    // Only a path may be anything but Unicode.
+    let text = |value: OsString| value.to_string_lossy().into_owned();
+    while let Some(raw) = it.next() {
+        match text(raw.clone()).as_str() {
             "-h" | "--help" => return ParseResult::Help(help_text()),
             "-V" | "--version" => {
                 return ParseResult::Version(format!("sima {}", env!("CARGO_PKG_VERSION")));
             }
             "-f" | "--filename" => match it.next() {
-                Some(v) => cfg.filename = Some(v),
+                Some(v) => cfg.filename = Some(v.into()),
                 None => return ParseResult::Error(tr("-f/--filename needs a value", "缺少 -f/--filename 参数值").into()),
             },
             "-o" | "--output-filename" => match it.next() {
-                Some(v) => cfg.output_filename = Some(v),
+                Some(v) => cfg.output_filename = Some(text(v)),
                 None => return ParseResult::Error(tr("-o/--output-filename needs a value", "缺少 -o/--output-filename 参数值").into()),
             },
             "--early-exit" => cfg.early_exit = true,
@@ -72,13 +75,14 @@ where
             "--disable-notifications" => cfg.disable_notifications = true,
             "--no-window-decoration" => cfg.no_window_decoration = true,
             "--copy-command" => match it.next() {
-                Some(v) => cfg.copy_command = Some(v),
+                Some(v) => cfg.copy_command = Some(text(v)),
                 None => return ParseResult::Error(tr("--copy-command needs a value", "缺少 --copy-command 参数值").into()),
             },
             "--initial-tool" => match it.next() {
-                Some(v) => match parse_tool(&v) {
+                Some(v) => match parse_tool(&text(v.clone())) {
                     Some(t) => cfg.initial_tool = t,
                     None => {
+                        let v = text(v);
                         return ParseResult::Error(tr!(
                             "Unknown tool '{v}' (one of: pointer/select, crop, brush, highlighter, arrow, rectangle, ellipse, line, mosaic, marker, text)",
                             "未知工具 '{v}'（可选: pointer/select, crop, brush, highlighter, arrow, rectangle, ellipse, line, mosaic, marker, text）"
@@ -88,7 +92,7 @@ where
                 None => return ParseResult::Error(tr("--initial-tool needs a value", "缺少 --initial-tool 参数值").into()),
             },
             s if s.starts_with("--filename=") => {
-                cfg.filename = Some(s["--filename=".len()..].to_string());
+                cfg.filename = Some(s["--filename=".len()..].into());
             }
             s if s.starts_with("--output-filename=") => {
                 cfg.output_filename = Some(s["--output-filename=".len()..].to_string());
@@ -107,9 +111,9 @@ where
             s if s.starts_with('-') => {
                 return ParseResult::Error(tr!("Unknown option: {s} (see --help)", "未知选项: {s}（使用 --help 查看用法）"));
             }
-            path => {
+            _ => {
                 if cfg.filename.is_none() {
-                    cfg.filename = Some(path.to_string());
+                    cfg.filename = Some(raw.into());
                 }
             }
         }
@@ -260,7 +264,7 @@ mod tests {
         let ParseResult::Run(cfg) = res else {
             panic!("expected Run");
         };
-        assert_eq!(cfg.filename.as_deref(), Some("-"));
+        assert_eq!(cfg.filename, Some("-".into()));
         assert_eq!(cfg.output_filename.as_deref(), Some("~/Pictures/out-%Y.png"));
         assert!(cfg.early_exit);
         assert!(cfg.fullscreen);
@@ -273,7 +277,7 @@ mod tests {
         let ParseResult::Run(cfg) = parse_args(["sima", "shot.png"]) else {
             panic!("expected Run");
         };
-        assert_eq!(cfg.filename.as_deref(), Some("shot.png"));
+        assert_eq!(cfg.filename, Some("shot.png".into()));
         assert_eq!(cfg.initial_tool, Tool::Brush);
         assert!(!cfg.early_exit);
     }

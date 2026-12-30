@@ -1,12 +1,15 @@
+use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::task::Poll;
+use std::time::Duration;
 
-use crate::ffi::{Failure, Refuse, Surface, can_write, check_size, decode_with_gdk_pixbuf, encode_with_gdk_pixbuf};
+use crate::ffi::{Failure, Reason, Refuse, Surface, can_write, check_size, decode_with_gdk_pixbuf, encode_with_gdk_pixbuf};
+use crate::job::Job;
 use crate::lang::tr;
 use crate::theme::Rgba;
 
@@ -106,44 +109,221 @@ fn format_state(st: &SavedState) -> String {
     out
 }
 
-/// Load image from file path, stdin ("-"), or Wayland clipboard (`None`).
-pub fn load_image(filename: Option<&str>, refuse: Refuse) -> Result<(Surface, String), Failure> {
-    match filename {
-        Some("-") => {
-            let surf = decode_reader(std::io::stdin().lock(), refuse)?;
-            Ok((surf, "stdin".into()))
-        }
-        Some(path) => {
-            let file = std::fs::File::open(path).map_err(|e| tr!("Cannot open '{path}': {e}", "无法打开 '{path}': {e}"))?;
-            let surf = decode_reader(file, refuse)?;
-            let name = Path::new(path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string());
-            Ok((surf, name))
-        }
-        None => {
-            let out = Command::new("wl-paste")
+/// A picture and where it comes from.
+pub struct Picture {
+    pub surface: Surface,
+    pub name: String,
+    pub file: Option<PathBuf>,
+}
+
+/// Where to read a picture from.
+pub enum Source {
+    Stdin,
+    File(PathBuf),
+    /// The clipboard, through wl-paste: before there is a window nobody tells us what is in it.
+    Clipboard,
+    /// What another program hands over: a picture, or a list of files if `list`.
+    Data { from: File, list: bool, dropped: bool },
+}
+
+/// A picture being read and decoded.
+pub struct Load {
+    job: Job<Result<Picture, Failure>>,
+    helper: Option<Child>,
+}
+
+impl Load {
+    pub fn start(source: Source) -> Result<Self, Failure> {
+        let mut helper = None;
+        let source = if let Source::Clipboard = source {
+            let mut child = Command::new("wl-paste")
                 .args(["--type", "image/png"])
-                .output()
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
                 .map_err(|e| tr!("Cannot run wl-paste to read the clipboard: {e}", "无法调用 wl-paste 读取剪贴板: {e}"))?;
-            if !out.status.success() || out.stdout.is_empty() {
-                return Err(tr("No picture in the clipboard (pass a file or pipe one in, as in grim -t ppm - | sima -f -)", "剪贴板中没有图片（可传入文件路径或通过管道输入，如 grim -t ppm - | sima -f -）").into());
-            }
-            let surf = Surface::from_png_bytes(&out.stdout)?;
-            Ok((surf, tr("Clipboard", "剪贴板").into()))
+            let from = File::from(OwnedFd::from(child.stdout.take().unwrap()));
+            helper = Some(child);
+            Source::Data { from, list: false, dropped: false }
+        } else {
+            source
+        };
+        let job = Job::start(move |done| {
+            let refuse = |failure| -> Infallible {
+                done(Err(failure));
+                loop {
+                    std::thread::park();
+                }
+            };
+            done(source.read(&refuse));
+        });
+        Ok(Self { job: job.map_err(|e| e.to_string())?, helper })
+    }
+
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.job.fd()
+    }
+
+    pub fn poll(&self) -> Option<Result<Picture, Failure>> {
+        self.job.poll()
+    }
+
+    pub fn wait(&self, limit: Option<Duration>) -> Option<Result<Picture, Failure>> {
+        self.job.wait(limit)
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        if let Some(helper) = &mut self.helper {
+            let _ = helper.kill();
+            let _ = helper.wait();
         }
     }
 }
 
+impl Source {
+    fn read(self, refuse: Refuse) -> Result<Picture, Failure> {
+        match self {
+            Source::Stdin => {
+                let surface = decode_reader(std::io::stdin().lock(), refuse)?;
+                Ok(Picture { surface, name: "stdin".into(), file: None })
+            }
+            Source::File(path) => read_file(path, refuse),
+            Source::Clipboard => unreachable!("Load::start turns it into Data"),
+            Source::Data { from, list: false, dropped } => {
+                let surface = decode_reader(Patient(from), refuse).map_err(|f| no_picture(f, dropped))?;
+                let name = if dropped { tr("Dropped picture", "拖入的图片") } else { tr("Clipboard", "剪贴板") };
+                Ok(Picture { surface, name: name.into(), file: None })
+            }
+            Source::Data { from, dropped, .. } => {
+                let mut list = Vec::new();
+                Patient(from).take(1 << 20).read_to_end(&mut list).map_err(unreadable)?;
+                let file = first_file(&list).ok_or_else(|| no_picture("no local file".into(), dropped))?;
+                read_file(file, refuse)
+            }
+        }
+    }
+}
+
+/// Says where a picture was expected, unless there is a better reason.
+fn no_picture(failure: Failure, dropped: bool) -> Failure {
+    match failure.reason {
+        Reason::Said(_) => failure,
+        _ if dropped => Failure::said(tr("What was dropped is not a picture", "拖入的内容不是图片").into()),
+        _ => Failure::said(tr("No picture in the clipboard", "剪贴板中没有图片").into()),
+    }
+}
+
+fn read_file(path: PathBuf, refuse: Refuse) -> Result<Picture, Failure> {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    // In a window, which file it was has to be part of the message.
+    let named = |mut failure: Failure| {
+        let name = short_name(&name);
+        let why = match &failure.reason {
+            Reason::Said(why) => why,
+            _ => tr("It is not a picture, or damaged", "不是图片，或者已损坏"),
+        };
+        failure.reason = Reason::Said(tr!("Cannot open '{name}': {why}", "无法打开“{name}”：{why}"));
+        failure
+    };
+    let open = || -> Result<Surface, Failure> {
+        let file = File::open(&path).map_err(|e| Failure {
+            text: tr!("Cannot open '{}': {e}", "无法打开 '{}': {e}", path.display()),
+            reason: Reason::Said(explain(&e)),
+        })?;
+        decode_reader(file, &|failure| refuse(named(failure)))
+    };
+    let surface = open().map_err(named)?;
+    let file = Some(std::path::absolute(&path).unwrap_or(path));
+    Ok(Picture { surface, name, file })
+}
+
+/// Fits a file name into a message.
+pub fn short_name(name: &str) -> String {
+    let name: Vec<char> = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if name.len() <= 40 {
+        return name.into_iter().collect();
+    }
+    let (start, end) = (&name[..24], &name[name.len() - 15..]);
+    start.iter().chain(&['…']).chain(end).collect()
+}
+
+fn explain(e: &std::io::Error) -> String {
+    let text = match e.kind() {
+        ErrorKind::NotFound => tr("The file does not exist", "文件不存在"),
+        ErrorKind::PermissionDenied => tr("Permission denied", "没有权限"),
+        ErrorKind::IsADirectory => tr("It is a folder", "这是文件夹"),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => tr("The disk is full", "磁盘已满"),
+        ErrorKind::ReadOnlyFilesystem => tr("The file system is read-only", "文件系统是只读的"),
+        ErrorKind::TimedOut => tr("The other program does not answer", "对方程序没有响应"),
+        _ => return e.to_string(),
+    };
+    text.into()
+}
+
+/// The first file on this computer in a `text/uri-list`.
+fn first_file(list: &[u8]) -> Option<PathBuf> {
+    list.split(|b| matches!(b, b'\r' | b'\n')).find_map(local_file)
+}
+
+/// The path in a `file:` address.
+pub fn local_file(uri: &[u8]) -> Option<PathBuf> {
+    let rest = uri.strip_prefix(b"file://")?;
+    let rest = rest.strip_prefix(b"localhost").unwrap_or(rest);
+    if !rest.starts_with(b"/") {
+        return None;
+    }
+    let mut path = Vec::with_capacity(rest.len());
+    let mut at = 0;
+    while at < rest.len() {
+        let hex = || u8::from_str_radix(std::str::from_utf8(rest.get(at + 1..at + 3)?).ok()?, 16).ok();
+        match hex().filter(|_| rest[at] == b'%') {
+            Some(byte) => {
+                path.push(byte);
+                at += 3;
+            }
+            None => {
+                path.push(rest[at]);
+                at += 1;
+            }
+        }
+    }
+    Some(OsString::from_vec(path).into())
+}
+
+/// Reads from another program, but gives up when nothing comes for a while.
+struct Patient(File);
+
+impl Read for Patient {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        match unsafe { libc::poll(&mut fd, 1, 10_000) } {
+            0 => Err(ErrorKind::TimedOut.into()),
+            n if n < 0 => Err(std::io::Error::last_os_error()),
+            _ => self.0.read(buf),
+        }
+    }
+}
+
+fn unreadable(e: std::io::Error) -> Failure {
+    let reason = if e.kind() == ErrorKind::UnexpectedEof { Reason::NotPicture } else { Reason::Said(explain(&e)) };
+    Failure { text: tr!("Cannot read the picture: {e}", "读取图片失败: {e}"), reason }
+}
+
 fn decode_reader(mut input: impl Read, refuse: Refuse) -> Result<Surface, Failure> {
-    let mut magic = [0; 2];
-    input.read_exact(&mut magic).map_err(|e| tr!("The picture is empty or incomplete: {e}", "图片数据为空或不完整: {e}"))?;
-    if &magic == b"P6" {
+    let mut bytes = Vec::new();
+    input.by_ref().take(2).read_to_end(&mut bytes).map_err(unreadable)?;
+    if bytes.len() < 2 {
+        let e = std::io::Error::from(ErrorKind::UnexpectedEof);
+        let text = tr!("The picture is empty or incomplete: {e}", "图片数据为空或不完整: {e}");
+        return Err(Failure { text, reason: if bytes.is_empty() { Reason::Empty } else { Reason::NotPicture } });
+    }
+    if bytes == b"P6" {
         return decode_ppm_p6(BufReader::with_capacity(128 * 1024, input));
     }
-    let mut bytes = magic.to_vec();
-    input.read_to_end(&mut bytes).map_err(|e| tr!("Cannot read the picture: {e}", "读取图片失败: {e}"))?;
+    input.take(2 << 30).read_to_end(&mut bytes).map_err(unreadable)?;
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Surface::from_png_bytes(&bytes);
     }
@@ -199,16 +379,6 @@ fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, Failure> {
     }
     surf.mark_dirty();
     Ok(surf)
-}
-
-fn explain(e: &std::io::Error) -> String {
-    let text = match e.kind() {
-        ErrorKind::PermissionDenied => tr("Permission denied", "没有权限"),
-        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => tr("The disk is full", "磁盘已满"),
-        ErrorKind::ReadOnlyFilesystem => tr("The file system is read-only", "文件系统是只读的"),
-        _ => return e.to_string(),
-    };
-    text.into()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -378,113 +548,9 @@ pub fn notify(disabled: bool, summary: &str, body: &str) {
     }
 }
 
-/// Own the chooser for exactly as long as its parent window is interested.
-pub struct SaveDialog {
-    child: Child,
-    output: Vec<u8>,
-}
-
-impl SaveDialog {
-    pub fn open(default_path: &Path) -> std::io::Result<Self> {
-        if let Some(parent) = default_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let name = default_path.to_string_lossy();
-        let spawn = |cmd: &mut Command| {
-            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
-        };
-        let child = spawn(Command::new("zenity").args([
-            "--file-selection",
-            "--save",
-            tr("--title=Save the annotated picture", "--title=保存标注图片"),
-            &format!("--filename={name}"),
-            tr("--file-filter=PNG pictures (*.png) | *.png", "--file-filter=PNG 图片 (*.png) | *.png"),
-            tr("--file-filter=All files | *", "--file-filter=所有文件 | *"),
-        ]))
-        .or_else(|_| spawn(Command::new("kdialog").args(["--getsavefilename", &name, "image/png"])))?;
-        Self::from_child(child)
-    }
-
-    fn from_child(child: Child) -> std::io::Result<Self> {
-        let dialog = Self { child, output: Vec::new() };
-        let fd = dialog.fd().ok_or(ErrorKind::BrokenPipe)?.as_raw_fd();
-        // Only the parent's end of this private pipe is made non-blocking.
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(dialog)
-    }
-
-    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
-        self.child.stdout.as_ref().map(AsFd::as_fd)
-    }
-
-    /// Drain the pipe even before exit so a writer
-    /// can never block on a full pipe while the parent waits for it.
-    pub fn poll(&mut self) -> std::io::Result<Poll<Option<PathBuf>>> {
-        let status = self.child.try_wait()?;
-        if let Some(pipe) = self.child.stdout.as_mut() {
-            let mut buf = [0u8; 1024];
-            loop {
-                match pipe.read(&mut buf) {
-                    Ok(0) => {
-                        self.child.stdout = None;
-                        break;
-                    }
-                    Ok(n) => {
-                        if self.output.len() + n > libc::PATH_MAX as usize + 1 {
-                            return Err(ErrorKind::InvalidData.into());
-                        }
-                        self.output.extend_from_slice(&buf[..n]);
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        let Some(status) = status else { return Ok(Poll::Pending) };
-        let chosen = String::from_utf8_lossy(&self.output);
-        let path = chosen.trim();
-        Ok(Poll::Ready((status.success() && !path.is_empty()).then(|| PathBuf::from(path))))
-    }
-}
-
-impl Drop for SaveDialog {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi::Reason;
-
-    #[test]
-    fn closing_dialog_reaps_its_child() {
-        let child = Command::new("sleep").arg("30").stdout(Stdio::piped()).spawn().unwrap();
-        let pid = child.id();
-        let mut dialog = SaveDialog::from_child(child).unwrap();
-        assert!(dialog.poll().unwrap().is_pending());
-        drop(dialog);
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
-    }
-
-    #[test]
-    fn chooser_distinguishes_completion_and_cancel() {
-        for (cmd, expected) in [("printf result", Some(PathBuf::from("result"))), ("exit 1", None)] {
-            let child = Command::new("sh").args(["-c", cmd]).stdout(Stdio::piped()).spawn().unwrap();
-            let mut dialog = SaveDialog::from_child(child).unwrap();
-            dialog.child.wait().unwrap();
-            assert_eq!(dialog.poll().unwrap(), Poll::Ready(expected));
-        }
-    }
 
     #[test]
     fn saved_state_roundtrip() {
@@ -502,6 +568,20 @@ mod tests {
     /// Decoders in a test may not find anything too large.
     fn decode(bytes: &[u8]) -> Result<Surface, Failure> {
         decode_reader(bytes, &|failure| panic!("{failure:?}"))
+    }
+
+    /// An empty folder of a test's own.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sima-test-{}-{name}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -526,7 +606,8 @@ mod tests {
     }
 
     #[test]
-    fn tells_something_else_from_too_much() {
+    fn tells_nothing_from_something_else_and_from_too_much() {
+        assert_eq!(decode(b"").err().unwrap().reason, Reason::Empty);
         assert_eq!(decode(b"x").err().unwrap().reason, Reason::NotPicture);
         assert_eq!(decode(b"P6\n1").err().unwrap().reason, Reason::NotPicture);
         assert_eq!(decode(b"\x89PNG\r\n\x1a\nabc").err().unwrap().reason, Reason::NotPicture);
@@ -536,18 +617,20 @@ mod tests {
         assert!(matches!(decode(&png).err().unwrap().reason, Reason::Said(_)));
     }
 
-    /// An empty folder of a test's own.
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sima-test-{}-{name}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        dir
+    #[test]
+    fn finds_the_first_local_file_in_a_list() {
+        let list = b"# from somewhere\r\nhttps://example.org/a.png\r\nfile:///a%20b/%E5%9B%BE%0a%25.png\r\nfile:///second\r\n";
+        assert_eq!(first_file(list), Some(PathBuf::from("/a b/图\n%.png")));
+        assert_eq!(first_file(b"file://localhost/x%zz%2"), Some(PathBuf::from("/x%zz%2")));
+        assert_eq!(first_file(b"file://elsewhere/x\nfile:x\n/x\n"), None);
+        assert_eq!(first_file(b""), None);
     }
 
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> =
-            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        names.sort();
-        names
+    #[test]
+    fn long_and_odd_names_fit_into_a_message() {
+        assert_eq!(short_name("a\nb.png"), "a b.png");
+        let short = short_name(&"图".repeat(200));
+        assert_eq!(short.chars().count(), 40);
     }
 
     #[test]

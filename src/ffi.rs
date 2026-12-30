@@ -16,6 +16,7 @@ pub const CAIRO_FILTER_NEAREST: c_int = 3;
 pub const CAIRO_STATUS_SUCCESS: c_int = 0;
 pub const CAIRO_STATUS_READ_ERROR: c_int = 10;
 pub const CAIRO_OPERATOR_SOURCE: c_int = 1;
+const PANGO_WRAP_WORD_CHAR: c_int = 2;
 
 type CairoReadFunc = unsafe extern "C" fn(*mut c_void, *mut u8, c_uint) -> c_int;
 
@@ -93,6 +94,9 @@ unsafe extern "C" {
     fn pango_font_description_free(desc: *mut c_void);
     fn pango_layout_set_font_description(layout: *mut c_void, desc: *const c_void);
     fn pango_layout_set_text(layout: *mut c_void, text: *const c_char, length: c_int);
+    fn pango_layout_set_width(layout: *mut c_void, width: c_int);
+    fn pango_layout_set_wrap(layout: *mut c_void, wrap: c_int);
+    fn pango_layout_set_alignment(layout: *mut c_void, alignment: c_int);
     fn pango_layout_get_pixel_size(layout: *mut c_void, width: *mut c_int, height: *mut c_int);
 }
 
@@ -118,6 +122,8 @@ unsafe extern "C" {
 /// Why there is no picture.
 #[derive(Debug, PartialEq)]
 pub enum Reason {
+    /// There was nothing at all.
+    Empty,
     /// It is something else, or damaged.
     NotPicture,
     /// This.
@@ -524,6 +530,42 @@ impl Context {
         self.close_path();
     }
 
+    /// Corners that bend gently into the sides, a superellipse. The shape of our windows' own parts.
+    pub fn smooth_rect_path(&self, x: f64, y: f64, w: f64, h: f64, r: f64) {
+        const SMOOTH: f64 = 0.45;
+        const STEPS: u32 = 12;
+        let e = (r * (1.0 + SMOOTH)).min(w * 0.5).min(h * 0.5);
+        let p = 2f64.ln() / -(1.0 - 0.29289 * r / e).ln();
+        self.new_path();
+        for (cx, cy, sx, sy, back) in [
+            (x + e, y + e, -1.0, -1.0, false),
+            (x + w - e, y + e, 1.0, -1.0, true),
+            (x + w - e, y + h - e, 1.0, 1.0, false),
+            (x + e, y + h - e, -1.0, 1.0, true),
+        ] {
+            for i in 0..=STEPS {
+                let t = (if back { STEPS - i } else { i }) as f64 / STEPS as f64 * std::f64::consts::FRAC_PI_2;
+                self.line_to(cx + sx * e * t.cos().max(0.0).powf(2.0 / p), cy + sy * e * t.sin().powf(2.0 / p));
+            }
+        }
+        self.close_path();
+    }
+
+    pub fn fill_smooth_rect(&self, (x, y, w, h): (f64, f64, f64, f64), r: f64, color: Rgba) {
+        self.smooth_rect_path(x, y, w, h, r);
+        self.set_color(color);
+        self.fill();
+    }
+
+    /// A line of this width just inside the edge.
+    pub fn stroke_smooth_rect(&self, (x, y, w, h): (f64, f64, f64, f64), r: f64, width: f64, color: Rgba) {
+        let i = width * 0.5;
+        self.smooth_rect_path(x + i, y + i, w - width, h - width, r - i);
+        self.set_color(color);
+        self.set_line_width(width);
+        self.stroke();
+    }
+
     pub fn fill_rounded_rect(&self, x: f64, y: f64, w: f64, h: f64, r: f64, color: Rgba) {
         self.rounded_rect_path(x, y, w, h, r);
         self.set_color(color);
@@ -568,6 +610,33 @@ impl Context {
         }
         self.new_path();
         self.restore();
+    }
+
+    /// Text in lines of at most `width`, centred on `(x + width / 2)` if asked to. Returns its height,
+    /// and only measures without a colour.
+    pub fn paragraph(&self, text: &str, at: (f64, f64), width: f64, center: bool, font: (&str, f64), color: Option<Rgba>) -> f64 {
+        let layout = unsafe { pango_cairo_create_layout(self.raw) };
+        let desc = make_font_desc(font.0, font.1);
+        let (mut w, mut h) = (0, 0);
+        unsafe {
+            pango_layout_set_font_description(layout, desc);
+            pango_layout_set_text(layout, text.as_ptr().cast(), text.len() as c_int);
+            pango_layout_set_width(layout, (width * 1024.0) as c_int);
+            pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+            pango_layout_set_alignment(layout, center as c_int);
+            pango_layout_get_pixel_size(layout, &mut w, &mut h);
+            if let Some(color) = color {
+                self.save();
+                self.set_color(color);
+                self.move_to(at.0, at.1);
+                pango_cairo_show_layout(self.raw, layout);
+                self.new_path();
+                self.restore();
+            }
+            pango_font_description_free(desc);
+            g_object_unref(layout);
+        }
+        h as f64
     }
 
     pub fn draw_text_centered(&self, text: &str, cx: f64, cy: f64, font_family: &str, size_px: f64, color: Rgba) {

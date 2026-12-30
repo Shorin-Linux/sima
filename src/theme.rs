@@ -24,8 +24,9 @@ pub struct Theme {
     pub text: Rgba,
     pub text_dim: Rgba,
     pub accent: Rgba,
-    #[allow(dead_code)]
     pub accent_fg: Rgba,
+    /// Text of what loses something.
+    pub danger: Rgba,
     pub dark: bool,
     /// System GTK font family (used by Pango with full Fontconfig fallback).
     pub font_family: String,
@@ -67,6 +68,9 @@ impl Theme {
         let accent_fg_rgb = get(&["accent_fg_color"])
             .unwrap_or(if accent_luma > 155 { (22, 24, 28) } else { (255, 255, 255) });
 
+        let danger_rgb = get(&["error_color", "destructive_color"])
+            .unwrap_or(if dark { (255, 138, 128) } else { (179, 38, 30) });
+
         let surface_rgb = get(&["popover_bg_color", "headerbar_bg_color", "card_bg_color"])
             .unwrap_or_else(|| mix_rgb(bg_rgb, text_rgb, if dark { 0.08 } else { 0.04 }));
         let border_rgb = get(&["borders"])
@@ -90,6 +94,7 @@ impl Theme {
             text_dim: Rgba::rgb(text_dim_rgb.0, text_dim_rgb.1, text_dim_rgb.2),
             accent: Rgba::rgb(accent_rgb.0, accent_rgb.1, accent_rgb.2),
             accent_fg: Rgba::rgb(accent_fg_rgb.0, accent_fg_rgb.1, accent_fg_rgb.2),
+            danger: Rgba::rgb(danger_rgb.0, danger_rgb.1, danger_rgb.2),
             dark,
             font_family: read_gtk_font_family(),
             stamp,

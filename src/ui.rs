@@ -1,6 +1,6 @@
 use crate::canvas::{Canvas, PRESET_COLORS, Tool};
 use crate::lang::tr;
-use crate::ffi::Context;
+use crate::ffi::{Context, measure_text_standalone};
 use crate::theme::{Rgba, Theme};
 
 pub const MIN_STROKE: f64 = 1.0;
@@ -400,6 +400,116 @@ pub fn draw_toolbar(
         cr.stroke_rounded_rect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 8.0, 1.0, theme.border);
         cr.draw_text(it.tip, px + 9.0, py + 5.0, &theme.font_family, 13.5, theme.text);
     }
+}
+
+type Rect = (f64, f64, f64, f64);
+
+pub fn inside((x, y, w, h): Rect, (px, py): (f64, f64)) -> bool {
+    px >= x && px <= x + w && py >= y && py <= y + h
+}
+
+/// The button of the window without a picture.
+pub fn start_button(font: &str, win_w: f64, win_h: f64) -> Rect {
+    let (tw, _) = measure_text_standalone(start_label(), font, 14.0);
+    let w = tw + 44.0;
+    (((win_w - w) * 0.5).round(), ((win_h - 38.0) * 0.5).round(), w.round(), 38.0)
+}
+
+fn start_label() -> &'static str {
+    tr("Open picture", "打开图片")
+}
+
+/// The window without a picture. `message` says what went wrong or what is going on.
+pub fn draw_start(cr: &Context, message: &str, theme: &Theme, hover: Option<(f64, f64)>, win_w: f64, win_h: f64) {
+    let font = &theme.font_family;
+    let b = start_button(font, win_w, win_h);
+    cr.fill_smooth_rect(b, 12.0, theme.accent);
+    if hover.is_some_and(|p| inside(b, p)) {
+        cr.fill_smooth_rect(b, 12.0, theme.accent_fg.with_alpha(28));
+    }
+    cr.draw_text_centered(start_label(), b.0 + b.2 * 0.5, b.1 + b.3 * 0.5, font, 14.0, theme.accent_fg);
+
+    let width = (win_w - 48.0).max(100.0);
+    let hint = tr("You can also drag a picture here, or paste one with Ctrl+V", "也可以把图片拖到这里，或按 Ctrl+V 粘贴");
+    cr.paragraph(hint, (24.0, b.1 + b.3 + 14.0), width, true, (font, 12.0), Some(theme.text.with_alpha(178)));
+    if !message.is_empty() {
+        let h = cr.paragraph(message, (0.0, 0.0), width, true, (font, 14.0), None);
+        cr.paragraph(message, (24.0, b.1 - 18.0 - h), width, true, (font, 14.0), Some(theme.text));
+    }
+}
+
+/// Asks before a new picture takes the place of unsaved work.
+pub struct Question {
+    /// The button the keyboard is on: 0 cancels, 1 opens.
+    pub focus: usize,
+}
+
+pub struct QuestionLayout {
+    panel: Rect,
+    pub buttons: [Rect; 2],
+}
+
+impl Question {
+    const PAD: f64 = 22.0;
+
+    fn title() -> &'static str {
+        tr("Open the new picture?", "打开新图片？")
+    }
+
+    fn text() -> &'static str {
+        tr(
+            "The changes to this picture have not been saved or copied. They will be lost.",
+            "当前图片的修改还没有保存或复制，打开后会丢失。",
+        )
+    }
+
+    fn labels() -> [&'static str; 2] {
+        [tr("Cancel", "取消"), tr("Discard and open", "放弃并打开")]
+    }
+
+    pub fn layout(cr: &Context, font: &str, win_w: f64, win_h: f64) -> QuestionLayout {
+        let w = 380f64.min(win_w - 32.0);
+        let inner = w - Self::PAD * 2.0;
+        let title = cr.paragraph(Self::title(), (0.0, 0.0), inner, false, (&bold(font), 16.0), None);
+        let text = cr.paragraph(Self::text(), (0.0, 0.0), inner, false, (font, 14.0), None);
+        let h = Self::PAD * 2.0 + title + 8.0 + text + 20.0 + 36.0;
+        let (x, y) = (((win_w - w) * 0.5).round(), ((win_h - h) * 0.5).round());
+        let mut right = x + w - Self::PAD;
+        let mut buttons = [(0.0, 0.0, 0.0, 0.0); 2];
+        for (button, label) in buttons.iter_mut().zip(Self::labels()).rev() {
+            let bw = (cr.measure_text(label, font, 14.0).0 + 32.0).max(76.0);
+            *button = (right - bw, y + h - Self::PAD - 36.0, bw, 36.0);
+            right -= bw + 10.0;
+        }
+        QuestionLayout { panel: (x, y, w, h), buttons }
+    }
+
+    pub fn draw(&self, cr: &Context, theme: &Theme, hover: Option<(f64, f64)>, win_w: f64, win_h: f64) {
+        let font = &theme.font_family;
+        let layout = Self::layout(cr, font, win_w, win_h);
+        let (x, y, w, h) = layout.panel;
+        cr.set_color(Rgba(0, 0, 0, if theme.dark { 110 } else { 70 }));
+        cr.paint();
+        cr.shadow(x, y, w, h, 16.0, 18.0, if theme.dark { 120 } else { 50 });
+        cr.fill_smooth_rect(layout.panel, 16.0, theme.surface.with_alpha(255));
+        cr.stroke_smooth_rect(layout.panel, 16.0, 1.0, theme.text.with_alpha(31));
+        let (tx, inner) = (x + Self::PAD, w - Self::PAD * 2.0);
+        let title = cr.paragraph(Self::title(), (tx, y + Self::PAD), inner, false, (&bold(font), 16.0), Some(theme.text));
+        cr.paragraph(Self::text(), (tx, y + Self::PAD + title + 8.0), inner, false, (font, 14.0), Some(theme.text));
+        for (i, (b, label)) in layout.buttons.into_iter().zip(Self::labels()).enumerate() {
+            let over = hover.is_some_and(|p| inside(b, p));
+            cr.fill_smooth_rect(b, 10.0, theme.text.with_alpha(if over { 41 } else { 20 }));
+            if self.focus == i {
+                cr.stroke_smooth_rect(b, 10.0, 2.0, theme.accent);
+            }
+            let color = if i == 1 { theme.danger } else { theme.text };
+            cr.draw_text_centered(label, b.0 + b.2 * 0.5, b.1 + b.3 * 0.5, font, 14.0, color);
+        }
+    }
+}
+
+fn bold(font: &str) -> String {
+    format!("{font} Bold")
 }
 
 pub fn draw_toast(cr: &Context, msg: &str, theme: &Theme, win_w: f64) {
