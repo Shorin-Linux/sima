@@ -11,6 +11,7 @@ use std::ptr::null;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use crate::io::local_file;
 use crate::job::Job;
@@ -47,7 +48,8 @@ impl Chooser {
         }
     }
 
-    /// The chosen path, or `None` when cancelled. `NotFound` means that nothing can ask.
+    /// The chosen path, or `None` when cancelled. `NotFound` means that nothing can ask,
+    /// `UnexpectedEof` that the dialog went away without an answer.
     pub fn poll(&mut self) -> std::io::Result<Poll<Option<PathBuf>>> {
         let portal = match &mut self.way {
             Way::Portal(portal) => portal,
@@ -57,6 +59,7 @@ impl Chooser {
             None => Ok(Poll::Pending),
             Some(Answer::Chosen(path)) => Ok(Poll::Ready(Some(path))),
             Some(Answer::Cancelled) => Ok(Poll::Ready(None)),
+            Some(Answer::Closed) => Err(ErrorKind::UnexpectedEof.into()),
             Some(Answer::NoPortal) => {
                 self.way = Way::Program(Program::open(self.save.as_deref())?);
                 Ok(Poll::Pending)
@@ -163,7 +166,24 @@ impl Variant {
 enum Answer {
     Chosen(PathBuf),
     Cancelled,
+    /// The dialog ended in some other way.
+    Closed,
+    /// There is no portal, or it's of no use.
     NoPortal,
+}
+
+/// Nobody closes a dialog this quickly, so none was shown.
+const AT_ONCE: Duration = Duration::from_millis(500);
+
+/// What a portal's response means. `path` is what was chosen, if it's on this computer.
+fn answer(code: u32, path: Option<PathBuf>, after: Duration) -> Answer {
+    match (code, path) {
+        (0, Some(path)) => Answer::Chosen(path),
+        (1, _) => Answer::Cancelled,
+        // Some portals say this when the dialog's window is closed. Another dialog would be wrong then.
+        (2.., _) if after > AT_ONCE => Answer::Closed,
+        _ => Answer::NoPortal,
+    }
 }
 
 struct Portal {
@@ -210,6 +230,7 @@ impl Portal {
 #[derive(Default)]
 struct Waiting {
     handle: CString,
+    since: Option<Instant>,
     answer: Option<Answer>,
 }
 
@@ -250,6 +271,7 @@ unsafe fn ask(shared: &Shared, method: &CStr, args: &CStr) -> Answer {
             let reply = Variant(reply);
             if g_variant_is_of_type(reply.0, c"(o)".as_ptr()) != 0 {
                 (*data.cast::<Waiting>()).handle = reply.child(0).text().to_owned();
+                (*data.cast::<Waiting>()).since = Some(Instant::now());
                 while (*data.cast::<Waiting>()).answer.is_none() {
                     if shared.dropped.load(Ordering::Acquire) {
                         let done = call(&(*data.cast::<Waiting>()).handle, c"org.freedesktop.portal.Request", c"Close", none);
@@ -286,21 +308,15 @@ unsafe extern "C" fn on_response(
         if CStr::from_ptr(path) != waiting.handle.as_c_str() || g_variant_is_of_type(args, c"(ua{sv})".as_ptr()) == 0 {
             return;
         }
-        // Closing the dialog can count as cancelling (1) or as something else (2).
-        waiting.answer = Some(Answer::Cancelled);
         let code = Variant(g_variant_get_child_value(args, 0));
         let results = Variant(g_variant_get_child_value(args, 1));
         let uris = g_variant_lookup_value(results.0, c"uris".as_ptr(), c"as".as_ptr());
-        if uris.is_null() {
-            return;
-        }
-        let uris = Variant(uris);
-        if g_variant_get_uint32(code.0) == 0
-            && g_variant_n_children(uris.0) > 0
-            && let Some(path) = local_file(uris.child(0).text().to_bytes())
-        {
-            waiting.answer = Some(Answer::Chosen(path));
-        }
+        let uris = (!uris.is_null()).then(|| Variant(uris));
+        let path = uris
+            .filter(|uris| g_variant_n_children(uris.0) > 0)
+            .and_then(|uris| local_file(uris.child(0).text().to_bytes()));
+        let after = waiting.since.map_or(Duration::ZERO, |at| at.elapsed());
+        waiting.answer = Some(answer(g_variant_get_uint32(code.0), path, after));
     }
 }
 
@@ -318,7 +334,7 @@ unsafe extern "C" fn on_owner_changed(
         if g_variant_is_of_type(args, c"(sss)".as_ptr()) != 0
             && Variant(g_variant_get_child_value(args, 2)).text().is_empty()
         {
-            (*data.cast::<Waiting>()).answer.get_or_insert(Answer::Cancelled);
+            (*data.cast::<Waiting>()).answer.get_or_insert(Answer::NoPortal);
         }
     }
 }
@@ -382,7 +398,8 @@ impl Program {
         if let Some(path) = save {
             let mut name = OsString::from("--filename=");
             name.push(path);
-            zenity.arg("--save").arg(name).arg(format!("--file-filter={pictures} | *.png *.jpg *.jpeg *.webp"));
+            // zenity 4 always asks before replacing a file, and ignores the option.
+            zenity.args(["--save", "--confirm-overwrite"]).arg(name).arg(format!("--file-filter={pictures} | *.png *.jpg *.jpeg *.webp"));
             kdialog.arg("--getsavefilename").arg(path).arg("image/png image/jpeg image/webp");
         } else {
             zenity.arg(format!("--file-filter={pictures} | *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.gif *.svg *.ppm"));
@@ -468,6 +485,16 @@ mod tests {
             dialog.child.wait().unwrap();
             assert_eq!(dialog.poll().unwrap(), Poll::Ready(expected));
         }
+    }
+
+    #[test]
+    fn only_cancelling_is_silent() {
+        let (file, soon, late) = (|| Some(PathBuf::from("/a")), Duration::ZERO, Duration::from_secs(5));
+        assert!(matches!(answer(0, file(), late), Answer::Chosen(_)));
+        assert!(matches!(answer(0, None, late), Answer::NoPortal));
+        assert!(matches!(answer(1, None, soon), Answer::Cancelled));
+        assert!(matches!(answer(2, None, soon), Answer::NoPortal));
+        assert!(matches!(answer(2, None, late), Answer::Closed));
     }
 
     #[test]

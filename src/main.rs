@@ -787,6 +787,7 @@ impl App {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.tell(
                 tr("No file chooser found (xdg-desktop-portal, zenity or kdialog)", "没有可用的文件选择器（xdg-desktop-portal、zenity 或 kdialog）").into(),
             ),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => self.tell(tr("No file was chosen", "未选择文件").into()),
             Err(e) => self.tell(tr!("Could not read from the file chooser: {e}", "文件选择器读取失败: {e}")),
             _ => {}
         }
