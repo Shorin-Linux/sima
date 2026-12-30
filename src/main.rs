@@ -78,7 +78,7 @@ impl View {
 
     fn zoom_at(&mut self, sx: f64, sy: f64, factor: f64) {
         let old = self.zoom;
-        let new_z = (old * factor).clamp(0.1, 16.0);
+        let new_z = (old * factor).clamp(old.min(0.1), 16.0);
         let ratio = new_z / old;
         self.pan_x = sx - (sx - self.pan_x) * ratio;
         self.pan_y = sy - (sy - self.pan_y) * ratio;
@@ -1415,9 +1415,13 @@ fn main() {
         }
     };
 
-    let (base, source_name) = match io::load_image(cfg.filename.as_deref()) {
+    let refuse = |failure: ffi::Failure| {
+        eprintln!("sima: {}", failure.text);
+        std::process::exit(1)
+    };
+    let (base, source_name) = match io::load_image(cfg.filename.as_deref(), &refuse) {
         Ok(v) => v,
-        Err(e) => {
+        Err(ffi::Failure { text: e, .. }) => {
             eprintln!("sima: {e}");
             // Started from a menu or a shortcut, nobody sees the line above.
             if cfg.filename.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stderr()) {

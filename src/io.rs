@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::task::Poll;
 
-use crate::ffi::{Surface, decode_with_gdk_pixbuf};
+use crate::ffi::{Failure, Refuse, Surface, check_size, decode_with_gdk_pixbuf};
 use crate::lang::tr;
 use crate::theme::Rgba;
 
@@ -105,15 +105,15 @@ fn format_state(st: &SavedState) -> String {
 }
 
 /// Load image from file path, stdin ("-"), or Wayland clipboard (`None`).
-pub fn load_image(filename: Option<&str>) -> Result<(Surface, String), String> {
+pub fn load_image(filename: Option<&str>, refuse: Refuse) -> Result<(Surface, String), Failure> {
     match filename {
         Some("-") => {
-            let surf = decode_reader(std::io::stdin().lock())?;
+            let surf = decode_reader(std::io::stdin().lock(), refuse)?;
             Ok((surf, "stdin".into()))
         }
         Some(path) => {
             let file = std::fs::File::open(path).map_err(|e| tr!("Cannot open '{path}': {e}", "无法打开 '{path}': {e}"))?;
-            let surf = decode_reader(file)?;
+            let surf = decode_reader(file, refuse)?;
             let name = Path::new(path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -134,7 +134,7 @@ pub fn load_image(filename: Option<&str>) -> Result<(Surface, String), String> {
     }
 }
 
-fn decode_reader(mut input: impl Read) -> Result<Surface, String> {
+fn decode_reader(mut input: impl Read, refuse: Refuse) -> Result<Surface, Failure> {
     let mut magic = [0; 2];
     input.read_exact(&mut magic).map_err(|e| tr!("The picture is empty or incomplete: {e}", "图片数据为空或不完整: {e}"))?;
     if &magic == b"P6" {
@@ -145,7 +145,7 @@ fn decode_reader(mut input: impl Read) -> Result<Surface, String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Surface::from_png_bytes(&bytes);
     }
-    decode_with_gdk_pixbuf(&bytes)
+    decode_with_gdk_pixbuf(&bytes, refuse)
 }
 
 // Consume exactly one delimiter after maxval: the first pixel may itself be whitespace.
@@ -175,13 +175,14 @@ fn ppm_number(input: &mut impl Read) -> Result<u32, String> {
 }
 
 /// Stream grim's binary PPM (P6) directly into Cairo, retaining only one RGB row.
-fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, String> {
+fn decode_ppm_p6(mut input: impl Read) -> Result<Surface, Failure> {
     let w = ppm_number(&mut input)?;
     let h = ppm_number(&mut input)?;
     let maxv = ppm_number(&mut input)?;
     if maxv != 255 || w == 0 || h == 0 {
         return Err(tr("Only 8-bit P6 PPM is supported", "仅支持 8-bit P6 PPM").into());
     }
+    check_size(w, h)?;
     let mut surf = Surface::new(w, h)?;
     let w = w as usize;
     let stride = surf.stride();
@@ -347,6 +348,7 @@ fn ensure_png_ext(mut p: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffi::Reason;
 
     #[test]
     fn closing_dialog_reaps_its_child() {
@@ -381,13 +383,18 @@ mod tests {
         assert_eq!(parsed, st);
     }
 
+    /// Decoders in a test may not find anything too large.
+    fn decode(bytes: &[u8]) -> Result<Surface, Failure> {
+        decode_reader(bytes, &|failure| panic!("{failure:?}"))
+    }
+
     #[test]
     fn streams_ppm_with_comments_and_binary_whitespace() {
         let input = b"P6\n# comment\n1 2\n255\n\x20\x0a\x23\x01\x02\x03";
-        let surf = decode_reader(&input[..]).unwrap();
+        let surf = decode(&input[..]).unwrap();
         assert_eq!(surf.data(), &[35, 10, 32, 255, 3, 2, 1, 255]);
-        assert!(decode_reader(&input[..input.len() - 1]).is_err());
-        assert!(decode_reader(&b"P6\n4294967297 1\n255\nabc"[..]).is_err());
+        assert!(decode(&input[..input.len() - 1]).is_err());
+        assert!(decode(&b"P6\n4294967297 1\n255\nabc"[..]).is_err());
     }
 
     #[test]
@@ -397,8 +404,19 @@ mod tests {
             src.data_mut().copy_from_slice(&[0, alpha, 0, alpha]);
             src.mark_dirty();
             let png = src.to_png_bytes().unwrap();
-            let decoded = decode_reader(&png[..]).unwrap();
+            let decoded = decode(&png[..]).unwrap();
             assert_eq!(src.data(), decoded.data());
         }
+    }
+
+    #[test]
+    fn tells_something_else_from_too_much() {
+        assert_eq!(decode(b"x").err().unwrap().reason, Reason::NotPicture);
+        assert_eq!(decode(b"P6\n1").err().unwrap().reason, Reason::NotPicture);
+        assert_eq!(decode(b"\x89PNG\r\n\x1a\nabc").err().unwrap().reason, Reason::NotPicture);
+        assert!(matches!(decode(b"P6 40000 1 255 ").err().unwrap().reason, Reason::Said(_)));
+        let mut png = Surface::new(1, 1).unwrap().to_png_bytes().unwrap();
+        png[16..20].copy_from_slice(&50000u32.to_be_bytes());
+        assert!(matches!(decode(&png).err().unwrap().reason, Reason::Said(_)));
     }
 }

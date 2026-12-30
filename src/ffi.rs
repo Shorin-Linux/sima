@@ -1,4 +1,5 @@
-use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_void};
+use std::convert::Infallible;
+use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_ulong, c_void};
 use std::ptr::{null, null_mut};
 
 use crate::theme::Rgba;
@@ -14,6 +15,7 @@ pub const CAIRO_FILTER_BILINEAR: c_int = 4;
 pub const CAIRO_FILTER_NEAREST: c_int = 3;
 pub const CAIRO_STATUS_SUCCESS: c_int = 0;
 pub const CAIRO_STATUS_READ_ERROR: c_int = 10;
+pub const CAIRO_OPERATOR_SOURCE: c_int = 1;
 
 type CairoReadFunc = unsafe extern "C" fn(*mut c_void, *mut u8, c_uint) -> c_int;
 
@@ -49,6 +51,8 @@ unsafe extern "C" {
     fn cairo_paint(cr: *mut c_void);
     fn cairo_translate(cr: *mut c_void, tx: c_double, ty: c_double);
     fn cairo_scale(cr: *mut c_void, sx: c_double, sy: c_double);
+    fn cairo_transform(cr: *mut c_void, matrix: *const [c_double; 6]);
+    fn cairo_set_operator(cr: *mut c_void, op: c_int);
     fn cairo_new_path(cr: *mut c_void);
     fn cairo_move_to(cr: *mut c_void, x: c_double, y: c_double);
     fn cairo_line_to(cr: *mut c_void, x: c_double, y: c_double);
@@ -95,12 +99,93 @@ unsafe extern "C" {
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
     fn g_object_unref(obj: *mut c_void);
+    fn g_signal_connect_data(
+        obj: *mut c_void,
+        signal: *const c_char,
+        handler: *const c_void,
+        data: *mut c_void,
+        destroy: *const c_void,
+        flags: c_int,
+    ) -> c_ulong;
+}
+
+/// Why there is no picture.
+#[derive(Debug, PartialEq)]
+pub enum Reason {
+    /// It is something else, or damaged.
+    NotPicture,
+    /// This.
+    Said(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Failure {
+    /// The whole story, for a terminal.
+    pub text: String,
+    pub reason: Reason,
+}
+
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self { text, reason: Reason::NotPicture }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+impl Failure {
+    pub fn said(text: String) -> Self {
+        Self { reason: Reason::Said(text.clone()), text }
+    }
+}
+
+/// Refuses pictures that Cairo or the memory can't hold.
+pub fn check_size(w: u32, h: u32) -> Result<(), Failure> {
+    let pixels = w as u64 * h as u64;
+    if w > 32767 || h > 32767 || pixels * 4 > i32::MAX as u64 {
+        return Err(Failure::said(tr!("The picture is too large: {w}×{h}", "图片太大：{w}×{h}")));
+    }
+    // The picture, its annotated copy, and what decoding takes. Small ones aren't worth asking.
+    let need = pixels * 12;
+    if need > 256 << 20 && available_memory().is_some_and(|free| need > free) {
+        return Err(Failure::said(tr!("Not enough memory for a picture of {w}×{h}", "内存不够，无法打开 {w}×{h} 的图片")));
+    }
+    Ok(())
+}
+
+fn available_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    Some(line.trim().strip_suffix(" kB")?.parse::<u64>().ok()? * 1024)
+}
+
+/// The orientation in EXIF data, which is a small TIFF file.
+fn exif_orientation(tiff: &[u8]) -> Option<u32> {
+    let little = tiff.starts_with(b"II");
+    let num = |at: usize, len: usize| {
+        let bytes = tiff.get(at..at.checked_add(len)?)?.iter();
+        let add = |n, &b| n << 8 | b as usize;
+        Some(if little { bytes.rev().fold(0, add) } else { bytes.fold(0, add) })
+    };
+    let dir = num(4, 4)?;
+    (0..num(dir, 2)?)
+        .map(|i| dir + 2 + i * 12)
+        .find(|&entry| num(entry, 2) == Some(0x112))
+        .and_then(|entry| num(entry + 8, 2))
+        .map(|n| n as u32)
 }
 
 /// Owned Cairo ARGB32 image surface (premultiplied BGRA on little-endian x86_64).
 pub struct Surface {
     raw: *mut c_void,
 }
+
+// SAFETY: a surface has one owner and Cairo ties none to a thread.
+unsafe impl Send for Surface {}
 
 impl Surface {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
@@ -135,7 +220,7 @@ impl Surface {
         Some(Self { raw })
     }
 
-    pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, String> {
+    pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, Failure> {
         struct SliceReader<'a> {
             data: &'a [u8],
             pos: usize,
@@ -150,6 +235,20 @@ impl Surface {
             r.pos += n;
             CAIRO_STATUS_SUCCESS
         }
+        let number = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        if let (Some(w), Some(h)) = (number(16), number(20)) {
+            check_size(w, h)?;
+        }
+        let mut orientation = 1;
+        let mut at = 8;
+        while let Some(len) = number(at) {
+            let end = at + 8 + len as usize;
+            if bytes[at + 4..].starts_with(b"eXIf") {
+                orientation = bytes.get(at + 8..end).and_then(exif_orientation).unwrap_or(1);
+                break;
+            }
+            at = end + 4;
+        }
         let mut reader = SliceReader { data: bytes, pos: 0 };
         let raw = unsafe { cairo_image_surface_create_from_png_stream(read_cb, (&mut reader as *mut SliceReader<'_>).cast()) };
         if raw.is_null() || unsafe { cairo_surface_status(raw) } != CAIRO_STATUS_SUCCESS {
@@ -161,10 +260,37 @@ impl Surface {
         // Own the decoded surface before any fallible conversion.
         let decoded = Self { raw };
         if unsafe { cairo_image_surface_get_format(raw) } == CAIRO_FORMAT_ARGB32 {
-            return Ok(decoded);
+            return Ok(decoded.oriented(orientation)?);
         }
         let dst = Self::new(decoded.width(), decoded.height())?;
         dst.context().blit_surface(&decoded, 0.0, 0.0, 1.0, false);
+        drop(decoded);
+        Ok(dst.oriented(orientation)?)
+    }
+
+    /// Turned and mirrored the way an EXIF orientation says.
+    fn oriented(self, orientation: u32) -> Result<Self, String> {
+        let (w, h) = (self.width() as f64, self.height() as f64);
+        // Where the pixels go: x' = m[0]x + m[2]y + m[4], y' = m[1]x + m[3]y + m[5].
+        let m = match orientation {
+            2 => [-1.0, 0.0, 0.0, 1.0, w, 0.0],
+            3 => [-1.0, 0.0, 0.0, -1.0, w, h],
+            4 => [1.0, 0.0, 0.0, -1.0, 0.0, h],
+            5 => [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+            6 => [0.0, 1.0, -1.0, 0.0, h, 0.0],
+            7 => [0.0, -1.0, -1.0, 0.0, h, w],
+            8 => [0.0, -1.0, 1.0, 0.0, 0.0, w],
+            _ => return Ok(self),
+        };
+        let (dw, dh) = if orientation > 4 { (h, w) } else { (w, h) };
+        let dst = Self::new(dw as u32, dh as u32)?;
+        let cr = dst.context();
+        unsafe {
+            cairo_transform(cr.raw, &m);
+            cairo_set_operator(cr.raw, CAIRO_OPERATOR_SOURCE);
+        }
+        cr.blit_surface(&self, 0.0, 0.0, 1.0, true);
+        drop(cr);
         Ok(dst)
     }
 
@@ -476,67 +602,100 @@ pub fn measure_text_standalone(text: &str, font_family: &str, size_px: f64) -> (
 
 // ---------- Lazy gdk-pixbuf loader (only loaded for JPEG/WebP/BMP, never for PNG/PPM) ----------
 
-pub fn decode_with_gdk_pixbuf(bytes: &[u8]) -> Result<Surface, String> {
-    struct Library(*mut c_void);
-    impl Drop for Library {
-        fn drop(&mut self) {
-            unsafe { libc::dlclose(self.0) };
-        }
+/// Dropped with a reference to the object in it.
+struct Object(*mut c_void);
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        unsafe { g_object_unref(self.0) };
     }
-    struct Loader(*mut c_void);
-    impl Drop for Loader {
-        fn drop(&mut self) {
-            unsafe { g_object_unref(self.0) };
-        }
+}
+
+struct Library(*mut c_void);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe { libc::dlclose(self.0) };
     }
-    unsafe {
+}
+
+impl Library {
+    fn gdk_pixbuf() -> Result<Self, String> {
         // GObject types can outlive the loader. Balance every dlopen while
         // keeping registered type callbacks valid for the process lifetime.
         let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
-        let lib = libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), flags);
+        let lib = unsafe { libc::dlopen(c"libgdk_pixbuf-2.0.so.0".as_ptr(), flags) };
         if lib.is_null() {
             return Err(tr("Cannot load libgdk_pixbuf-2.0.so.0 for this picture format", "无法加载 libgdk_pixbuf-2.0.so.0 解码该图片格式").into());
         }
-        let _library = Library(lib);
-        macro_rules! sym {
-            ($name:literal, $ty:ty) => {{
-                let p = libc::dlsym(lib, concat!($name, "\0").as_ptr().cast());
-                if p.is_null() {
-                    return Err(tr!("Missing symbol {}", "缺少符号 {}", $name));
-                }
-                std::mem::transmute::<*mut c_void, $ty>(p)
-            }};
+        Ok(Self(lib))
+    }
+}
+
+macro_rules! sym {
+    ($lib:ident, $name:literal, $ty:ty) => {{
+        let p = libc::dlsym($lib.0, concat!($name, "\0").as_ptr().cast());
+        if p.is_null() {
+            return Err(tr!("Missing symbol {}", "缺少符号 {}", $name).into());
         }
-        let loader_new: extern "C" fn() -> *mut c_void = sym!("gdk_pixbuf_loader_new", _);
+        std::mem::transmute::<*mut c_void, $ty>(p)
+    }};
+}
+
+/// Takes the reason and never returns.
+pub type Refuse<'a> = &'a dyn Fn(Failure) -> Infallible;
+
+/// `refuse` is called with the reason, and never returns, when the size turns out to be too
+/// large: there is no other way to stop a decoder, and some abort the program on such sizes.
+pub fn decode_with_gdk_pixbuf(bytes: &[u8], refuse: Refuse) -> Result<Surface, Failure> {
+    extern "C" fn size_prepared(_: *mut c_void, w: c_int, h: c_int, refuse: *mut c_void) {
+        if let Err(e) = check_size(w.max(0) as u32, h.max(0) as u32) {
+            unsafe { (*refuse.cast::<Refuse>())(e) };
+        }
+    }
+    unsafe {
+        let lib = Library::gdk_pixbuf()?;
+        let loader_new: extern "C" fn() -> *mut c_void = sym!(lib, "gdk_pixbuf_loader_new", _);
         let loader_write: extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int =
-            sym!("gdk_pixbuf_loader_write", _);
+            sym!(lib, "gdk_pixbuf_loader_write", _);
         let loader_close: extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int =
-            sym!("gdk_pixbuf_loader_close", _);
+            sym!(lib, "gdk_pixbuf_loader_close", _);
         let loader_get_pixbuf: extern "C" fn(*mut c_void) -> *mut c_void =
-            sym!("gdk_pixbuf_loader_get_pixbuf", _);
-        let get_width: extern "C" fn(*mut c_void) -> c_int = sym!("gdk_pixbuf_get_width", _);
-        let get_height: extern "C" fn(*mut c_void) -> c_int = sym!("gdk_pixbuf_get_height", _);
-        let get_stride: extern "C" fn(*mut c_void) -> c_int = sym!("gdk_pixbuf_get_rowstride", _);
-        let get_n_channels: extern "C" fn(*mut c_void) -> c_int = sym!("gdk_pixbuf_get_n_channels", _);
-        let get_pixels: extern "C" fn(*mut c_void) -> *const u8 = sym!("gdk_pixbuf_get_pixels", _);
+            sym!(lib, "gdk_pixbuf_loader_get_pixbuf", _);
+        let get_width: extern "C" fn(*mut c_void) -> c_int = sym!(lib, "gdk_pixbuf_get_width", _);
+        let get_height: extern "C" fn(*mut c_void) -> c_int = sym!(lib, "gdk_pixbuf_get_height", _);
+        let get_stride: extern "C" fn(*mut c_void) -> c_int = sym!(lib, "gdk_pixbuf_get_rowstride", _);
+        let get_n_channels: extern "C" fn(*mut c_void) -> c_int = sym!(lib, "gdk_pixbuf_get_n_channels", _);
+        let get_pixels: extern "C" fn(*mut c_void) -> *const u8 = sym!(lib, "gdk_pixbuf_get_pixels", _);
+        let get_option: extern "C" fn(*mut c_void, *const c_char) -> *const c_char = sym!(lib, "gdk_pixbuf_get_option", _);
 
         let loader = loader_new();
         if loader.is_null() {
             return Err(tr("Cannot create the picture decoder", "创建图片解码器失败").into());
         }
-        let _loader = Loader(loader);
+        let _loader = Object(loader);
+        g_signal_connect_data(loader, c"size-prepared".as_ptr(), size_prepared as *const c_void, (&raw const refuse).cast_mut().cast(), null(), 0);
         // No GError details are consumed, so don't allocate one on error.
         let ok1 = loader_write(loader, bytes.as_ptr(), bytes.len(), null_mut());
         let ok2 = loader_close(loader, null_mut());
         let pb = loader_get_pixbuf(loader);
         if ok1 == 0 || ok2 == 0 || pb.is_null() {
-            return Err(tr("Cannot decode this picture format", "图片格式解码失败").into());
+            let mut failure = Failure::from(tr("Cannot decode this picture format", "图片格式解码失败"));
+            // Decoders limit themselves to the memory there is, but don't tell that from a damaged file.
+            if available_memory().is_some_and(|free| free < (bytes.len() as u64 * 60).max(512 << 20)) {
+                failure.reason = Reason::Said(tr("There is not enough memory, or it is not a picture", "内存不够，或者不是图片").into());
+            }
+            return Err(failure);
         }
         let w = get_width(pb).max(1) as u32;
         let h = get_height(pb).max(1) as u32;
         let stride = get_stride(pb) as usize;
         let ch = get_n_channels(pb) as usize;
         let pixels = get_pixels(pb);
+
+        check_size(w, h)?;
+        let turn = get_option(pb, c"orientation".as_ptr());
+        let turn = if turn.is_null() { 1 } else { CStr::from_ptr(turn).to_str().ok().and_then(|s| s.parse().ok()).unwrap_or(1) };
 
         let mut surf = Surface::new(w, h)?;
         let dst_stride = surf.stride();
@@ -558,7 +717,8 @@ pub fn decode_with_gdk_pixbuf(bytes: &[u8]) -> Result<Surface, String> {
             }
         }
         surf.mark_dirty();
-        Ok(surf)
+        drop(_loader);
+        Ok(surf.oriented(turn)?)
     }
 }
 
@@ -701,15 +861,52 @@ impl Drop for Xkb {
     }
 }
 
-/// Silence unused import if `null` is not needed.
-#[allow(dead_code)]
-fn _keep_null() -> *const c_void {
-    null()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turns_pictures_like_their_orientation_says() {
+        // Pixels 1 2 3 above 4 5 6, each its own colour.
+        for (orientation, w, expected) in [
+            (1, 3, [1, 2, 3, 4, 5, 6]),
+            (2, 3, [3, 2, 1, 6, 5, 4]),
+            (3, 3, [6, 5, 4, 3, 2, 1]),
+            (4, 3, [4, 5, 6, 1, 2, 3]),
+            (5, 2, [1, 4, 2, 5, 3, 6]),
+            (6, 2, [4, 1, 5, 2, 6, 3]),
+            (7, 2, [6, 3, 5, 2, 4, 1]),
+            (8, 2, [3, 6, 2, 5, 1, 4]),
+        ] {
+            let mut s = Surface::new(3, 2).unwrap();
+            for (i, p) in s.data_mut().chunks_exact_mut(4).enumerate() {
+                p.copy_from_slice(&[i as u8 + 1, 0, 0, 255]);
+            }
+            s.mark_dirty();
+            let turned = s.oriented(orientation).unwrap();
+            let got: Vec<u8> = turned.data().chunks_exact(4).map(|p| p[0]).collect();
+            assert_eq!((turned.width(), got.as_slice()), (w, &expected[..]), "orientation {orientation}");
+        }
+    }
+
+    #[test]
+    fn reads_the_orientation_from_exif() {
+        let big = b"MM\0*\0\0\0\x08\0\x02\x01\x0f\0\x02\0\0\0\x01\0\0\0\0\x01\x12\0\x03\0\0\0\x01\0\x06\0\0";
+        assert_eq!(exif_orientation(big), Some(6));
+        let little = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x08\0\0\0";
+        assert_eq!(exif_orientation(little), Some(8));
+        for len in 0..big.len() - 3 {
+            assert_eq!(exif_orientation(&big[..len]), None);
+        }
+        assert_eq!(exif_orientation(b"II*\0\xff\xff\xff\xff"), None);
+    }
+
+    #[test]
+    fn refuses_what_cairo_cannot_hold() {
+        assert!(check_size(1, 1).is_ok() && check_size(10000, 20).is_ok() && check_size(32767, 100).is_ok());
+        assert!(check_size(32768, 1).is_err() && check_size(1, 40000).is_err() && check_size(30000, 30000).is_err());
+        assert!(check_size(u32::MAX, u32::MAX).is_err());
+    }
 
     #[test]
     fn split_shadow_matches_whole_rings() {
