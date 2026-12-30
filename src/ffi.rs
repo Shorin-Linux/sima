@@ -169,7 +169,7 @@ pub fn check_size(w: u32, h: u32) -> Result<(), Failure> {
     Ok(())
 }
 
-fn available_memory() -> Option<u64> {
+pub fn available_memory() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
     Some(line.trim().strip_suffix(" kB")?.parse::<u64>().ok()? * 1024)
@@ -177,6 +177,46 @@ fn available_memory() -> Option<u64> {
 
 /// The orientation in EXIF data, which is a small TIFF file.
 fn exif_orientation(tiff: &[u8]) -> Option<u32> {
+    tiff_number(tiff, 0x112)
+}
+
+/// The size the common formats state. It spares starting a decoder that can't be stopped again.
+fn stated_size(b: &[u8]) -> Option<(u32, u32)> {
+    let le = |at: usize, len: usize| Some(b.get(at..at + len)?.iter().rev().fold(0, |n, &b| n << 8 | b as u32));
+    let be = |at: usize| Some((*b.get(at)? as u32) << 8 | *b.get(at + 1)? as u32);
+    if b.starts_with(b"\xff\xd8") {
+        let mut at = 2;
+        loop {
+            match *b.get(at + 1)? {
+                0xff => at += 1,
+                // The frame header, whose numbers leave out tables.
+                0xc0..=0xcf if !matches!(b[at + 1], 0xc4 | 0xc8 | 0xcc) => return Some((be(at + 7)?, be(at + 5)?)),
+                0x01 | 0xd0..=0xd7 => at += 2,
+                _ => at += 2 + be(at + 2)? as usize,
+            }
+        }
+    }
+    if b.starts_with(b"GIF8") {
+        return Some((le(6, 2)?, le(8, 2)?));
+    }
+    if b.starts_with(b"BM") {
+        // Rows from the top down are stated as a negative height.
+        return Some(if le(14, 4)? == 12 { (le(18, 2)?, le(20, 2)?) } else { (le(18, 4)?, (le(22, 4)? as i32).unsigned_abs()) });
+    }
+    if b.starts_with(b"RIFF") && b.get(8..12)? == b"WEBP" {
+        return match b.get(12..16)? {
+            b"VP8X" => Some((le(24, 3)? + 1, le(27, 3)? + 1)),
+            b"VP8L" => Some(((le(21, 4)? & 0x3fff) + 1, (le(21, 4)? >> 14 & 0x3fff) + 1)),
+            _ => Some((le(26, 2)? & 0x3fff, le(28, 2)? & 0x3fff)),
+        };
+    }
+    if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {
+        return Some((tiff_number(b, 0x100)?, tiff_number(b, 0x101)?));
+    }
+    None
+}
+
+fn tiff_number(tiff: &[u8], tag: usize) -> Option<u32> {
     let little = tiff.starts_with(b"II");
     let num = |at: usize, len: usize| {
         let bytes = tiff.get(at..at.checked_add(len)?)?.iter();
@@ -186,8 +226,9 @@ fn exif_orientation(tiff: &[u8]) -> Option<u32> {
     let dir = num(4, 4)?;
     (0..num(dir, 2)?)
         .map(|i| dir + 2 + i * 12)
-        .find(|&entry| num(entry, 2) == Some(0x112))
-        .and_then(|entry| num(entry + 8, 2))
+        .find(|&entry| num(entry, 2) == Some(tag))
+        // Type 4 is a long number, 3 a short one.
+        .and_then(|entry| num(entry + 8, if num(entry + 2, 2)? == 4 { 4 } else { 2 }))
         .map(|n| n as u32)
 }
 
@@ -728,6 +769,9 @@ pub fn decode_with_gdk_pixbuf(bytes: &[u8], refuse: Refuse) -> Result<Surface, F
             unsafe { (*refuse.cast::<Refuse>())(e) };
         }
     }
+    if let Some((w, h)) = stated_size(bytes) {
+        check_size(w, h)?;
+    }
     unsafe {
         let lib = Library::gdk_pixbuf()?;
         let loader_new: extern "C" fn() -> *mut c_void = sym!(lib, "gdk_pixbuf_loader_new", _);
@@ -1056,6 +1100,28 @@ mod tests {
             assert_eq!(exif_orientation(&big[..len]), None);
         }
         assert_eq!(exif_orientation(b"II*\0\xff\xff\xff\xff"), None);
+    }
+
+    #[test]
+    fn reads_the_size_that_a_file_states() {
+        let bytes = |parts: &[&[u8]]| parts.concat();
+        let jpeg = bytes(&[b"\xff\xd8\xff\xe0\0\x04\xff\xc0\xff\xff\xc2\0\x0b\x08\x01\x02\x03\x04"]);
+        assert_eq!(stated_size(&jpeg), Some((0x304, 0x102)));
+        assert_eq!(stated_size(b"GIF89a\x01\x02\x03\x04"), Some((0x201, 0x403)));
+        let bmp = bytes(&[b"BM", &[0; 12], &40u32.to_le_bytes(), &300u32.to_le_bytes(), &(-200i32).to_le_bytes()]);
+        assert_eq!(stated_size(&bmp), Some((300, 200)));
+        let webp = |kind: &[u8], rest: &[u8]| bytes(&[b"RIFF\0\0\0\0WEBP", kind, &[0; 4], rest]);
+        assert_eq!(stated_size(&webp(b"VP8X", &[0, 0, 0, 0, 99, 0, 0, 49, 0, 0])), Some((100, 50)));
+        assert_eq!(stated_size(&webp(b"VP8L", &[0x2f, 99, 0x40, 0x0c, 0])), Some((100, 50)));
+        assert_eq!(stated_size(&webp(b"VP8 ", &[0, 0, 0, 0x9d, 1, 0x2a, 100, 0, 50, 0])), Some((100, 50)));
+        let tiff = b"II*\0\x08\0\0\0\x02\0\x00\x01\x03\0\x01\0\0\0\x08\0\0\0\x01\x01\x04\0\x01\0\0\0\x01\0\x01\0";
+        assert_eq!(stated_size(tiff), Some((8, 65537)));
+        for file in [&jpeg, &bmp, &tiff.to_vec()] {
+            for len in 0..file.len() - 2 {
+                assert_eq!(stated_size(&file[..len]).filter(|_| len < 10), None);
+            }
+        }
+        assert_eq!(stated_size(b"<svg/>"), None);
     }
 
     #[test]

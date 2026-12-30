@@ -1,14 +1,15 @@
 use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::fs::{File, Permissions};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use crate::ffi::{Failure, Reason, Refuse, Surface, can_write, check_size, decode_with_gdk_pixbuf, encode_with_gdk_pixbuf};
+use crate::ffi::{Failure, Reason, Refuse, Surface, can_write, available_memory, check_size, decode_with_gdk_pixbuf, encode_with_gdk_pixbuf};
 use crate::job::Job;
 use crate::lang::tr;
 use crate::theme::Rgba;
@@ -290,7 +291,28 @@ pub fn local_file(uri: &[u8]) -> Option<PathBuf> {
             }
         }
     }
-    Some(OsString::from_vec(path).into())
+    // No file has this in its name.
+    (!path.contains(&0)).then(|| OsString::from_vec(path).into())
+}
+
+/// Reads another program's text.
+pub fn read_text(from: File) -> Result<String, String> {
+    let mut text = Vec::new();
+    Patient(from).take(MAX_TEXT as u64 * 4 + 1).read_to_end(&mut text).map_err(|e| explain(&e))?;
+    let text = plain_text(&String::from_utf8_lossy(&text));
+    if text.chars().count() > MAX_TEXT {
+        return Err(tr("The text is too long", "文字太长").into());
+    }
+    Ok(text)
+}
+
+/// The most characters to paste into an annotation, which is laid out anew for every frame.
+const MAX_TEXT: usize = 10_000;
+
+/// Text as it could have been typed: line breaks, but no other control characters.
+fn plain_text(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
+    text.chars().filter(|&c| c == '\n' || !c.is_control()).collect()
 }
 
 /// Reads from another program, but gives up when nothing comes for a while.
@@ -312,6 +334,16 @@ fn unreadable(e: std::io::Error) -> Failure {
     Failure { text: tr!("Cannot read the picture: {e}", "读取图片失败: {e}"), reason }
 }
 
+/// The most that is read before looking for a picture in it.
+const MAX_INPUT: u64 = 1 << 30;
+
+fn read_most(input: impl Read, limit: u64, bytes: &mut Vec<u8>) -> Result<(), Failure> {
+    if input.take(limit).read_to_end(bytes).map_err(unreadable)? as u64 == limit {
+        return Err(Failure::said(tr("There is too much data for a picture", "数据太大，不能作为图片打开").into()));
+    }
+    Ok(())
+}
+
 fn decode_reader(mut input: impl Read, refuse: Refuse) -> Result<Surface, Failure> {
     let mut bytes = Vec::new();
     input.by_ref().take(2).read_to_end(&mut bytes).map_err(unreadable)?;
@@ -323,7 +355,9 @@ fn decode_reader(mut input: impl Read, refuse: Refuse) -> Result<Surface, Failur
     if bytes == b"P6" {
         return decode_ppm_p6(BufReader::with_capacity(128 * 1024, input));
     }
-    input.take(2 << 30).read_to_end(&mut bytes).map_err(unreadable)?;
+    // Endless or absurd input must not take the memory that unsaved work needs.
+    let limit = available_memory().map_or(MAX_INPUT, |free| MAX_INPUT.min(free / 4));
+    read_most(input, limit, &mut bytes)?;
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Surface::from_png_bytes(&bytes);
     }
@@ -405,8 +439,7 @@ pub fn target(path: &Path, chosen: bool) -> (PathBuf, Format) {
         return (path.to_owned(), format);
     }
     // Pipes and devices keep their names, and so does the output when it goes to a file.
-    let output = ["/dev/stdout", "/dev/fd", "/proc"].iter().any(|p| path.starts_with(p));
-    if output || std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+    if follow(path).is_none() || std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
         return (path.to_owned(), Format::Png);
     }
     let name = path.file_name().unwrap_or_default();
@@ -432,6 +465,15 @@ fn free_name(path: &Path, stem: &OsStr, extension: &OsStr) -> PathBuf {
         .map(|n| path.with_file_name(joined(stem, &if n > 1 { format!("-{n}") } else { String::new() }, extension)))
         .find(|p| p.symlink_metadata().is_err())
         .unwrap()
+}
+
+/// The name for a further picture where one name is given for all: it must not replace the last.
+pub fn beside(path: &Path) -> PathBuf {
+    let (path, _) = target(path, false);
+    if follow(&path).is_none() || !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        return path;
+    }
+    free_name(&path, path.file_stem().unwrap_or_default(), path.extension().unwrap_or_default())
 }
 
 /// What to call the annotated copy of a file. It never takes the place of the file.
@@ -461,44 +503,113 @@ pub fn save(bytes: &[u8], path: &Path) -> Result<(), String> {
     replace(bytes, path).map_err(|e| tr!("Cannot save: {}", "保存失败: {}", explain(&e)))
 }
 
+/// The file itself behind links. `None` for what a program was given open, like /dev/stdout:
+/// it may have no name any more, so it can only be written to.
+fn follow(path: &Path) -> Option<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        if ["/dev/fd", "/proc"].iter().any(|p| path.starts_with(p)) {
+            return None;
+        }
+        let Ok(to) = std::fs::read_link(&path) else { break };
+        path = path.parent().unwrap_or(Path::new("")).join(to);
+    }
+    Some(path)
+}
+
 /// A file is only replaced once the new one is complete, so nothing can destroy it halfway.
 fn replace(bytes: &[u8], path: &Path) -> std::io::Result<()> {
-    let old = match File::options().write(true).open(path) {
+    let Some(path) = follow(path) else { return std::fs::write(path, bytes) };
+    let old = match File::options().write(true).open(&path) {
         Ok(mut file) => {
             let meta = file.metadata()?;
             if !meta.is_file() {
                 return file.write_all(bytes);
             }
-            Some(meta)
+            Some((file, meta))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    // A link stays a link to the new file.
-    let mut path = path.to_owned();
-    for _ in 0..40 {
-        let Ok(to) = std::fs::read_link(&path) else { break };
-        path = path.parent().unwrap_or(Path::new("")).join(to);
-    }
     let mut n = 0;
-    let (temporary, mut file) = loop {
+    let made = loop {
         let name = path.with_file_name(format!(".sima-{}-{n}.tmp", std::process::id()));
-        match File::create_new(&name) {
-            Ok(file) => break (name, file),
+        // Nobody else may read what replaces a private file.
+        let mode = if old.is_some() { 0o600 } else { 0o666 };
+        match File::options().write(true).create_new(true).mode(mode).open(&name) {
+            Ok(file) => break Ok((name, file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists && n < 100 => n += 1,
-            Err(e) => return Err(e),
+            Err(e) => break Err(e),
         }
     };
+    let Some((old, meta)) = old else {
+        let (temporary, file) = made?;
+        return finish(bytes, file, None, &temporary, &path);
+    };
+    let (temporary, file) = match made {
+        Ok(made) => made,
+        Err(e) if full(&e) => return Err(e),
+        // The folder can't be written to, but the file can.
+        Err(_) => return overwrite(bytes, old, &path),
+    };
+    let new = file.metadata()?;
+    // What a new file would lack.
+    if meta.nlink() > 1
+        || (meta.uid(), meta.gid()) != (new.uid(), new.gid())
+        || has_attributes(&old)
+        || has_attributes(&file)
+    {
+        let _ = std::fs::remove_file(&temporary);
+        return overwrite(bytes, old, &path);
+    }
+    match finish(bytes, file, Some(meta.permissions()), &temporary, &path) {
+        Err(e) if !full(&e) => overwrite(bytes, old, &path),
+        result => result,
+    }
+}
+
+fn full(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge)
+}
+
+/// Fills the temporary file and puts it in its place, or removes it.
+fn finish(bytes: &[u8], mut file: File, mode: Option<Permissions>, temporary: &Path, path: &Path) -> std::io::Result<()> {
     let mut finish = || {
         file.write_all(bytes)?;
-        if let Some(old) = &old {
-            file.set_permissions(old.permissions())?;
+        if let Some(mode) = mode.clone() {
+            file.set_permissions(mode)?;
         }
         file.sync_all()?;
-        std::fs::rename(&temporary, &path)
+        std::fs::rename(temporary, path)
     };
     finish().inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(temporary);
+    })
+}
+
+/// Whether a file has extended attributes, such as an access list. Every file has a label
+/// where SELinux is used, and gets it again.
+fn has_attributes(file: &File) -> bool {
+    let mut names = [0u8; 1024];
+    let len = unsafe { libc::flistxattr(file.as_raw_fd(), names.as_mut_ptr().cast(), names.len()) };
+    match usize::try_from(len) {
+        Ok(len) => names[..len].split(|&b| b == 0).any(|n| !n.is_empty() && n != b"security.selinux"),
+        // Too many to fit, unless the file system has none at all.
+        Err(_) => std::io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE),
+    }
+}
+
+/// Writes into the file as it is. If that fails, its old content is put back.
+fn overwrite(bytes: &[u8], mut file: File, path: &Path) -> std::io::Result<()> {
+    let old = std::fs::read(path)?;
+    let mut write = |bytes: &[u8]| {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(bytes)?;
+        file.set_len(bytes.len() as u64)?;
+        file.sync_all()
+    };
+    write(bytes).inspect_err(|_| {
+        let _ = write(&old);
     })
 }
 
@@ -623,6 +734,7 @@ mod tests {
         assert_eq!(first_file(list), Some(PathBuf::from("/a b/图\n%.png")));
         assert_eq!(first_file(b"file://localhost/x%zz%2"), Some(PathBuf::from("/x%zz%2")));
         assert_eq!(first_file(b"file://elsewhere/x\nfile:x\n/x\n"), None);
+        assert_eq!(first_file(b"file:///a%00b.png"), None);
         assert_eq!(first_file(b""), None);
     }
 
@@ -692,5 +804,73 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"two");
         assert_eq!(names(&dir), ["a.png", "dangling.png", "link.png", "new.png"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_new_file_would_lose_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("keep");
+        let (file, other) = (dir.join("a.png"), dir.join("b.png"));
+        std::fs::write(&file, b"a longer old one").unwrap();
+        std::fs::hard_link(&file, &other).unwrap();
+        save(b"new", &file).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"new");
+        std::fs::remove_file(&other).unwrap();
+
+        let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        let set = unsafe { libc::setxattr(path.as_ptr(), c"user.note".as_ptr(), c"x".as_ptr().cast(), 1, 0) };
+        // Not every file system has them.
+        if set == 0 {
+            let inode = std::fs::metadata(&file).unwrap().ino();
+            save(b"newer", &file).unwrap();
+            assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+            assert!(has_attributes(&File::open(&file).unwrap()));
+        }
+        // The file may be written, its folder may not.
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o500)).unwrap();
+        save(b"newest", &file).unwrap();
+        assert!(save(b"new", &other).is_err());
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"newest");
+        assert_eq!(names(&dir), ["a.png"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writes_into_open_files_that_have_no_name() {
+        let dir = folder("open");
+        let name = dir.join("gone");
+        let mut file = File::options().read(true).write(true).create_new(true).open(&name).unwrap();
+        std::fs::remove_file(&name).unwrap();
+        let path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
+        assert_eq!(target(&path, false).0, path);
+        save(b"here", &path).unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "here");
+        assert!(names(&dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_further_picture_gets_its_own_name() {
+        let dir = folder("beside");
+        assert_eq!(beside(&dir.join("a.jpg")), dir.join("a.jpg"));
+        std::fs::write(dir.join("a.jpg"), "").unwrap();
+        assert_eq!(beside(&dir.join("a.jpg")), dir.join("a-2.jpg"));
+        assert_eq!(beside(Path::new("/dev/null")), Path::new("/dev/null"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pasted_text_is_like_typed_text() {
+        assert_eq!(plain_text("a\r\nb\rc\n\u{1b}[0m\td\0"), "a\nb\nc\n[0m    d");
+    }
+
+    #[test]
+    fn endless_input_is_refused() {
+        let end = read_most(std::io::repeat(b'x'), 100_000, &mut Vec::new());
+        assert!(matches!(end.unwrap_err().reason, Reason::Said(_)));
+        assert!(read_most(&[1; 99][..], 100, &mut Vec::new()).is_ok());
     }
 }
