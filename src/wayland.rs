@@ -40,6 +40,7 @@ pub const BTN_MIDDLE: u32 = 0x112;
 const PICTURE_TYPES: [&str; 7] =
     ["image/png", "image/tiff", "image/bmp", "image/x-bmp", "image/x-MS-bmp", "image/webp", "image/jpeg"];
 const FILE_TYPE: &str = "text/uri-list";
+const TEXT_TYPES: [&str; 5] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT"];
 
 /// How long a size must hold before unused buffer memory is given back.
 const RESIZE_SETTLED: Duration = Duration::from_millis(500);
@@ -262,8 +263,12 @@ type MimeTypes = Mutex<Vec<String>>;
 
 /// The best type on offer.
 fn wanted(offer: &wl_data_offer::WlDataOffer, files: bool) -> Option<&'static str> {
+    first_type(offer, PICTURE_TYPES.into_iter().chain(files.then_some(FILE_TYPE)))
+}
+
+fn first_type(offer: &wl_data_offer::WlDataOffer, mut wanted: impl Iterator<Item = &'static str>) -> Option<&'static str> {
     let types = offer.data::<MimeTypes>()?.lock().ok()?;
-    PICTURE_TYPES.into_iter().chain(files.then_some(FILE_TYPE)).find(|t| types.iter().any(|o| o == t))
+    wanted.find(|t| types.iter().any(|o| o == t))
 }
 
 fn receive(offer: &wl_data_offer::WlDataOffer, mime: &str) -> std::io::Result<Data> {
@@ -577,12 +582,27 @@ impl WaylandWindow {
         }
     }
 
-    /// What is in the clipboard, if it's a picture or, with `files`, a list of files.
-    pub fn clipboard(&self, files: bool) -> std::io::Result<Option<Data>> {
-        let Some(offer) = self.state.seats.get(self.state.key_seat).and_then(|s| s.selection.as_ref()) else {
-            return Ok(None);
-        };
-        wanted(offer, files).map(|mime| receive(offer, mime)).transpose()
+    /// The clipboard of whoever used the keyboard last.
+    fn selection(&self) -> Option<&wl_data_offer::WlDataOffer> {
+        self.state.seats.get(self.state.key_seat)?.selection.as_ref()
+    }
+
+    /// The picture or list of files in the clipboard.
+    pub fn clipboard(&self) -> std::io::Result<Option<Data>> {
+        let Some(offer) = self.selection() else { return Ok(None) };
+        wanted(offer, true).map(|mime| receive(offer, mime)).transpose()
+    }
+
+    /// The first picture in the clipboard of any seat.
+    pub fn any_picture(&self) -> std::io::Result<Option<Data>> {
+        let mut offers = self.state.seats.iter().filter_map(|s| s.selection.as_ref());
+        offers.find_map(|offer| Some(receive(offer, wanted(offer, false)?))).transpose()
+    }
+
+    /// The text in the clipboard.
+    pub fn clipboard_text(&self) -> std::io::Result<Option<Data>> {
+        let Some(offer) = self.selection() else { return Ok(None) };
+        first_type(offer, TEXT_TYPES.into_iter()).map(|mime| receive(offer, mime)).transpose()
     }
 
     /// Tells the program something was dragged from that its data was read.
@@ -756,7 +776,7 @@ impl WaylandWindow {
 
     /// Poll for Wayland events, blocking up to `timeout_ms` (`-1` = wait forever, `0` = non-blocking).
     /// Something to read from any of `others` ends the wait as well.
-    pub fn poll_events(&mut self, timeout_ms: i32, others: [Option<BorrowedFd<'_>>; 2]) -> Result<Vec<WlEvent>, String> {
+    pub fn poll_events(&mut self, timeout_ms: i32, others: [Option<BorrowedFd<'_>>; 3]) -> Result<Vec<WlEvent>, String> {
         let next = self.state.seats.iter().filter_map(|s| s.repeat).map(|r| r.1).min();
         let timeout_ms = next.map_or(timeout_ms, |at| {
             let ms = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
@@ -785,6 +805,7 @@ impl WaylandWindow {
                     libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: interest, revents: 0 },
                     other(others[0]),
                     other(others[1]),
+                    other(others[2]),
                 ];
                 let ret = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) };
                 let pfd = fds[0];

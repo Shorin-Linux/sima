@@ -22,6 +22,7 @@ use chooser::Chooser;
 use cli::{Config, ParseResult, parse_args, resolve_output_path};
 use ffi::{Context, Failure, Reason, Surface};
 use io::{Format, Load, Picture, Source};
+use job::Job;
 use lang::tr;
 use theme::{Rgba, Theme};
 use ui::{
@@ -104,6 +105,8 @@ struct TextEdit {
     color: Rgba,
     size: f64,
     with_bg: bool,
+    /// Text from the clipboard that is still on its way.
+    pasting: Option<Job<Result<String, String>>>,
 }
 
 struct ToolbarCache {
@@ -459,9 +462,36 @@ impl App {
         self.terminal = false;
     }
 
-    /// Opens what is in the clipboard. `asked` for by the user, or just looked at the start.
+    fn cannot_paste(&mut self, why: &str) {
+        self.show_toast(tr!("Cannot paste: {why}", "粘贴失败：{why}"));
+    }
+
+    fn poll_text(&mut self, win: &mut WaylandWindow) {
+        let Some(te) = self.text_edit.as_mut() else { return };
+        let Some(result) = te.pasting.as_ref().and_then(Job::poll) else { return };
+        te.pasting = None;
+        match result {
+            Ok(text) => {
+                te.text.push_str(&text);
+                self.dirty = true;
+                self.update_ime_rect(win);
+            }
+            Err(e) => self.cannot_paste(&e),
+        }
+    }
+
+    /// Opens what is in the clipboard, or adds it to the text being typed. `asked` for by the user, or just looked at the start.
     fn paste(&mut self, asked: bool, win: &mut WaylandWindow) {
-        match win.clipboard(asked) {
+        if let Some(te) = self.text_edit.as_mut()
+            && let Some(data) = win.clipboard_text().transpose()
+        {
+            match data.and_then(|data| Job::start(move |done| done(io::read_text(data.from)))) {
+                Ok(job) => te.pasting = Some(job),
+                Err(e) => self.cannot_paste(&e.to_string()),
+            }
+            return;
+        }
+        match if asked { win.clipboard() } else { win.any_picture() } {
             Ok(Some(data)) => self.load(Source::Data { from: data.from, list: data.list, dropped: false }, win),
             Ok(None) if asked => self.tell(tr("No picture in the clipboard", "剪贴板中没有图片").into()),
             Ok(None) => {}
@@ -1006,7 +1036,7 @@ impl App {
                 self.should_exit = true;
             }
             WlEvent::Selection => {
-                if self.paste_until.take().is_some_and(|until| Instant::now() < until) {
+                if self.paste_until.is_some_and(|until| Instant::now() < until) {
                     self.paste(false, win);
                 }
             }
@@ -1197,6 +1227,7 @@ impl App {
                 color: self.canvas.color,
                 size: self.canvas.font_size,
                 with_bg: self.canvas.filled,
+                pasting: None,
             });
             self.update_ime_rect(win);
             self.dirty = true;
@@ -1835,7 +1866,9 @@ fn main() {
         // A picture that has to wait would end every wait at once.
         let load_fd = app.load.as_ref().filter(|_| !app.holding()).map(Load::fd);
 
-        let events = match win.poll_events(timeout_ms, [chooser_fd, load_fd]) {
+        let text_fd = app.text_edit.as_ref().and_then(|te| te.pasting.as_ref()).map(Job::fd);
+
+        let events = match win.poll_events(timeout_ms, [chooser_fd, load_fd, text_fd]) {
             Ok(ev) => ev,
             Err(e) => {
                 eprintln!("sima: {e}");
@@ -1856,6 +1889,7 @@ fn main() {
         }
         app.poll_chooser(&mut win);
         app.poll_load(&mut win);
+        app.poll_text(&mut win);
         if app.should_exit {
             break;
         }
