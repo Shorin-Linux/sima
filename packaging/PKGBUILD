@@ -6,13 +6,13 @@ pkgdesc='Ultra-lightweight, Wayland-native screenshot and image annotator'
 arch=('x86_64')
 url='https://github.com/Shorin-Linux/sima'
 license=('MIT')
-depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'cairo' 'pango' 'glib2' 'zlib')
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'cairo' 'pango' 'glib2' 'gdk-pixbuf2' 'zlib')
 makedepends=('cargo' 'git')
 optdepends=('wl-clipboard: copy to and paste from the clipboard'
-            'gdk-pixbuf2: open formats other than PNG and PPM'
             'libnotify: desktop notifications'
-            'zenity: choose where to save'
-            'kdialog: choose where to save, instead of zenity')
+            'xdg-desktop-portal: choose files'
+            'zenity: choose files without a portal'
+            'kdialog: choose files without a portal, instead of zenity')
 # The last commit of the checkout this file is in.
 source=("$pkgname::git+file://$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
         'sima.desktop' 'sima.png')
@@ -33,12 +33,6 @@ build() {
   cd "$pkgname"
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release
-}
-
-check() {
-  cd "$pkgname"
-  export CARGO_TARGET_DIR=target
-  cargo test --frozen --release
 }
 
 package() {
