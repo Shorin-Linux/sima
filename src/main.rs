@@ -470,9 +470,8 @@ impl App {
         let Some(te) = self.text_edit.as_mut() else { return };
         let Some(result) = te.pasting.as_ref().and_then(Job::poll) else { return };
         te.pasting = None;
-        match result {
-            Ok(text) => {
-                te.text.push_str(&text);
+        match result.and_then(|text| io::add_text(&mut te.text, &text)) {
+            Ok(()) => {
                 self.dirty = true;
                 self.update_ime_rect(win);
             }
@@ -820,7 +819,7 @@ impl App {
         if matches!(result, Ok(Poll::Pending)) {
             return;
         }
-        let saving = chooser.save.is_some();
+        let (saving, elsewhere) = (chooser.save.is_some(), chooser.elsewhere);
         self.chooser = None;
         match result {
             Ok(Poll::Ready(Some(path))) if saving => {
@@ -830,7 +829,19 @@ impl App {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && saving => {
                 // Nothing can ask, so it goes where nothing is in the way.
                 let path = self.source.as_deref().map_or_else(|| resolve_output_path(None), io::suggest);
-                self.save_to_path(&path, false, win);
+                if self.save_to_path(&path, false, win)
+                    && elsewhere
+                    && let Some(path) = &self.saved_path
+                {
+                    let path = io::shorten(&path.to_string_lossy(), 60);
+                    self.show_toast(tr!("Not on this computer, saved to {path}", "所选位置不在本机，已保存到 {path}"));
+                    if let Some((_, until)) = &mut self.toast {
+                        *until += Duration::from_secs(3);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && elsewhere => {
+                self.tell(tr("That file is not on this computer", "所选文件不在本机").into());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.tell(
                 tr("No file chooser found (xdg-desktop-portal, zenity or kdialog)", "没有可用的文件选择器（xdg-desktop-portal、zenity 或 kdialog）").into(),

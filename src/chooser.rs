@@ -21,6 +21,8 @@ use crate::lang::tr;
 pub struct Chooser {
     /// The suggested place. `None` when choosing a file to open.
     pub save: Option<PathBuf>,
+    /// The portal answered with a place on another computer.
+    pub elsewhere: bool,
     way: Way,
 }
 
@@ -38,7 +40,7 @@ impl Chooser {
             let _ = std::fs::create_dir_all(folder);
         }
         let way = Way::Portal(Portal::open(save.clone(), parent)?);
-        Ok(Self { save, way })
+        Ok(Self { save, elsewhere: false, way })
     }
 
     pub fn fd(&self) -> Option<BorrowedFd<'_>> {
@@ -60,7 +62,8 @@ impl Chooser {
             Some(Answer::Chosen(path)) => Ok(Poll::Ready(Some(path))),
             Some(Answer::Cancelled) => Ok(Poll::Ready(None)),
             Some(Answer::Closed) => Err(ErrorKind::UnexpectedEof.into()),
-            Some(Answer::NoPortal) => {
+            Some(answer @ (Answer::NoPortal | Answer::Elsewhere)) => {
+                self.elsewhere = matches!(answer, Answer::Elsewhere);
                 self.way = Way::Program(Program::open(self.save.as_deref())?);
                 Ok(Poll::Pending)
             }
@@ -168,6 +171,8 @@ enum Answer {
     Cancelled,
     /// The dialog ended in some other way.
     Closed,
+    /// Not a place on this computer.
+    Elsewhere,
     /// There is no portal, or it's of no use.
     NoPortal,
 }
@@ -175,10 +180,10 @@ enum Answer {
 /// Nobody closes a dialog this quickly, so none was shown.
 const AT_ONCE: Duration = Duration::from_millis(500);
 
-/// What a portal's response means. `path` is what was chosen, if it's on this computer.
-fn answer(code: u32, path: Option<PathBuf>, after: Duration) -> Answer {
-    match (code, path) {
-        (0, Some(path)) => Answer::Chosen(path),
+/// What a portal's response means. `uri` is what was chosen.
+fn answer(code: u32, uri: Option<&[u8]>, after: Duration) -> Answer {
+    match (code, uri) {
+        (0, Some(uri)) => local_file(uri).map_or(Answer::Elsewhere, Answer::Chosen),
         (1, _) => Answer::Cancelled,
         // Some portals say this when the dialog's window is closed. Another dialog would be wrong then.
         (2.., _) if after > AT_ONCE => Answer::Closed,
@@ -312,11 +317,9 @@ unsafe extern "C" fn on_response(
         let results = Variant(g_variant_get_child_value(args, 1));
         let uris = g_variant_lookup_value(results.0, c"uris".as_ptr(), c"as".as_ptr());
         let uris = (!uris.is_null()).then(|| Variant(uris));
-        let path = uris
-            .filter(|uris| g_variant_n_children(uris.0) > 0)
-            .and_then(|uris| local_file(uris.child(0).text().to_bytes()));
+        let uri = uris.filter(|uris| g_variant_n_children(uris.0) > 0).map(|uris| uris.child(0));
         let after = waiting.since.map_or(Duration::ZERO, |at| at.elapsed());
-        waiting.answer = Some(answer(g_variant_get_uint32(code.0), path, after));
+        waiting.answer = Some(answer(g_variant_get_uint32(code.0), uri.as_ref().map(|uri| uri.text().to_bytes()), after));
     }
 }
 
@@ -489,9 +492,10 @@ mod tests {
 
     #[test]
     fn only_cancelling_is_silent() {
-        let (file, soon, late) = (|| Some(PathBuf::from("/a")), Duration::ZERO, Duration::from_secs(5));
-        assert!(matches!(answer(0, file(), late), Answer::Chosen(_)));
+        let (soon, late) = (Duration::ZERO, Duration::from_secs(5));
+        assert!(matches!(answer(0, Some(b"file:///a"), late), Answer::Chosen(_)));
         assert!(matches!(answer(0, None, late), Answer::NoPortal));
+        assert!(matches!(answer(0, Some(b"smb://host/a"), late), Answer::Elsewhere));
         assert!(matches!(answer(1, None, soon), Answer::Cancelled));
         assert!(matches!(answer(2, None, soon), Answer::NoPortal));
         assert!(matches!(answer(2, None, late), Answer::Closed));

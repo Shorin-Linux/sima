@@ -243,11 +243,17 @@ fn read_file(path: PathBuf, refuse: Refuse) -> Result<Picture, Failure> {
 
 /// Fits a file name into a message.
 pub fn short_name(name: &str) -> String {
+    shorten(name, 40)
+}
+
+/// Leaves out the middle of what is longer than `max` characters.
+pub fn shorten(name: &str, max: usize) -> String {
     let name: Vec<char> = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if name.len() <= 40 {
+    if name.len() <= max {
         return name.into_iter().collect();
     }
-    let (start, end) = (&name[..24], &name[name.len() - 15..]);
+    let end = max * 3 / 8;
+    let (start, end) = (&name[..max - 1 - end], &name[name.len() - end..]);
     start.iter().chain(&['…']).chain(end).collect()
 }
 
@@ -298,16 +304,29 @@ pub fn local_file(uri: &[u8]) -> Option<PathBuf> {
 /// Reads another program's text.
 pub fn read_text(from: File) -> Result<String, String> {
     let mut text = Vec::new();
-    Patient(from).take(MAX_TEXT as u64 * 4 + 1).read_to_end(&mut text).map_err(|e| explain(&e))?;
-    let text = plain_text(&String::from_utf8_lossy(&text));
-    if text.chars().count() > MAX_TEXT {
-        return Err(tr("The text is too long", "文字太长").into());
+    let limit = MAX_TEXT as u64 * 4;
+    Patient(from).take(limit + 1).read_to_end(&mut text).map_err(|e| explain(&e))?;
+    if text.len() as u64 > limit {
+        return Err(too_long());
     }
-    Ok(text)
+    Ok(plain_text(&String::from_utf8_lossy(&text)))
 }
 
-/// The most characters to paste into an annotation, which is laid out anew for every frame.
-const MAX_TEXT: usize = 10_000;
+/// Adds pasted text to an annotation, unless that becomes too long.
+pub fn add_text(annotation: &mut String, text: &str) -> Result<(), String> {
+    if annotation.chars().count() + text.chars().count() > MAX_TEXT {
+        return Err(too_long());
+    }
+    annotation.push_str(text);
+    Ok(())
+}
+
+fn too_long() -> String {
+    tr("The text is too long", "文字太长").into()
+}
+
+/// The most characters an annotation gets by pasting. It is laid out anew for every frame.
+const MAX_TEXT: usize = 2000;
 
 /// Text as it could have been typed: line breaks, but no other control characters.
 fn plain_text(text: &str) -> String {
@@ -339,7 +358,11 @@ const MAX_INPUT: u64 = 1 << 30;
 
 fn read_most(input: impl Read, limit: u64, bytes: &mut Vec<u8>) -> Result<(), Failure> {
     if input.take(limit).read_to_end(bytes).map_err(unreadable)? as u64 == limit {
-        return Err(Failure::said(tr("There is too much data for a picture", "数据太大，不能作为图片打开").into()));
+        return Err(Failure::said(if limit < MAX_INPUT {
+            tr("There is not enough memory for so much data", "内存不够，无法打开这么大的数据").into()
+        } else {
+            tr("There is too much data for a picture", "数据太大，不能作为图片打开").into()
+        }));
     }
     Ok(())
 }
@@ -537,20 +560,20 @@ fn replace(bytes: &[u8], path: &Path) -> std::io::Result<()> {
         // Nobody else may read what replaces a private file.
         let mode = if old.is_some() { 0o600 } else { 0o666 };
         match File::options().write(true).create_new(true).mode(mode).open(&name) {
-            Ok(file) => break Ok((name, file)),
+            Ok(file) => break Ok((Temporary(name), file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists && n < 100 => n += 1,
             Err(e) => break Err(e),
         }
     };
     let Some((old, meta)) = old else {
         let (temporary, file) = made?;
-        return finish(bytes, file, None, &temporary, &path);
+        fill(bytes, file, None)?;
+        return std::fs::rename(&temporary.0, &path);
     };
     let (temporary, file) = match made {
         Ok(made) => made,
-        Err(e) if full(&e) => return Err(e),
-        // The folder can't be written to, but the file can.
-        Err(_) => return overwrite(bytes, old, &path),
+        Err(e) if refused(&e) => return overwrite(bytes, old, &path),
+        Err(e) => return Err(e),
     };
     let new = file.metadata()?;
     // What a new file would lack.
@@ -559,32 +582,40 @@ fn replace(bytes: &[u8], path: &Path) -> std::io::Result<()> {
         || has_attributes(&old)
         || has_attributes(&file)
     {
-        let _ = std::fs::remove_file(&temporary);
+        drop(temporary);
         return overwrite(bytes, old, &path);
     }
-    match finish(bytes, file, Some(meta.permissions()), &temporary, &path) {
-        Err(e) if !full(&e) => overwrite(bytes, old, &path),
+    fill(bytes, file, Some(meta.permissions()))?;
+    match std::fs::rename(&temporary.0, &path) {
+        Err(e) if refused(&e) => {
+            drop(temporary);
+            overwrite(bytes, old, &path)
+        }
         result => result,
     }
 }
 
-fn full(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge)
+/// Whether the folder doesn't let files be made or replaced in it, while the file itself may
+/// still be written to. After any other error it's better left alone.
+fn refused(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::CrossesDevices)
 }
 
-/// Fills the temporary file and puts it in its place, or removes it.
-fn finish(bytes: &[u8], mut file: File, mode: Option<Permissions>, temporary: &Path, path: &Path) -> std::io::Result<()> {
-    let mut finish = || {
-        file.write_all(bytes)?;
-        if let Some(mode) = mode.clone() {
-            file.set_permissions(mode)?;
-        }
-        file.sync_all()?;
-        std::fs::rename(temporary, path)
-    };
-    finish().inspect_err(|_| {
-        let _ = std::fs::remove_file(temporary);
-    })
+/// Its name is gone once it took the place of the file, otherwise it is removed.
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn fill(bytes: &[u8], mut file: File, mode: Option<Permissions>) -> std::io::Result<()> {
+    file.write_all(bytes)?;
+    if let Some(mode) = mode {
+        file.set_permissions(mode)?;
+    }
+    file.sync_all()
 }
 
 /// Whether a file has extended attributes, such as an access list. Every file has a label
@@ -872,5 +903,21 @@ mod tests {
         let end = read_most(std::io::repeat(b'x'), 100_000, &mut Vec::new());
         assert!(matches!(end.unwrap_err().reason, Reason::Said(_)));
         assert!(read_most(&[1; 99][..], 100, &mut Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn pasting_counts_for_the_whole_annotation() {
+        let mut text = "字".repeat(1500);
+        assert!(add_text(&mut text, &"a".repeat(501)).is_err());
+        assert_eq!(text.chars().count(), 1500);
+        assert!(add_text(&mut text, &"a".repeat(500)).is_ok());
+        assert!(add_text(&mut text, "b").is_err());
+    }
+
+    #[test]
+    fn only_a_refusal_makes_it_write_into_the_original() {
+        let is = |code| refused(&std::io::Error::from_raw_os_error(code));
+        assert!([libc::EACCES, libc::EPERM, libc::EROFS, libc::EXDEV].into_iter().all(is));
+        assert!(![libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EMFILE, libc::EINVAL].into_iter().any(is));
     }
 }

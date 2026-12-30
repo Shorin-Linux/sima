@@ -186,7 +186,8 @@ fn stated_size(b: &[u8]) -> Option<(u32, u32)> {
     let be = |at: usize| Some((*b.get(at)? as u32) << 8 | *b.get(at + 1)? as u32);
     if b.starts_with(b"\xff\xd8") {
         let mut at = 2;
-        loop {
+        // Between markers there is nothing else in the head of an intact file.
+        while *b.get(at)? == 0xff {
             match *b.get(at + 1)? {
                 0xff => at += 1,
                 // The frame header, whose numbers leave out tables.
@@ -195,6 +196,7 @@ fn stated_size(b: &[u8]) -> Option<(u32, u32)> {
                 _ => at += 2 + be(at + 2)? as usize,
             }
         }
+        return None;
     }
     if b.starts_with(b"GIF8") {
         return Some((le(6, 2)?, le(8, 2)?));
@@ -1107,6 +1109,10 @@ mod tests {
         let bytes = |parts: &[&[u8]]| parts.concat();
         let jpeg = bytes(&[b"\xff\xd8\xff\xe0\0\x04\xff\xc0\xff\xff\xc2\0\x0b\x08\x01\x02\x03\x04"]);
         assert_eq!(stated_size(&jpeg), Some((0x304, 0x102)));
+        let off = bytes(&[b"\xff\xd8\xff\xe0\0\x03\0", &jpeg[8..]]);
+        assert_eq!(stated_size(&off), Some((0x304, 0x102)));
+        let off = bytes(&[b"\xff\xd8\xff\xe0\0\x02\0", &jpeg[8..]]);
+        assert_eq!(stated_size(&off), None);
         assert_eq!(stated_size(b"GIF89a\x01\x02\x03\x04"), Some((0x201, 0x403)));
         let bmp = bytes(&[b"BM", &[0; 12], &40u32.to_le_bytes(), &300u32.to_le_bytes(), &(-200i32).to_le_bytes()]);
         assert_eq!(stated_size(&bmp), Some((300, 200)));
